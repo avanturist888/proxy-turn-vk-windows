@@ -1,0 +1,44 @@
+package core
+
+import (
+	"net"
+	"testing"
+)
+
+func TestExcludeCIDRsValidAndNoPublicDNS(t *testing.T) {
+	if len(vkExcludeCIDRs) == 0 {
+		t.Fatal("vkExcludeCIDRs must not be empty")
+	}
+
+	nets := make([]*net.IPNet, 0, len(vkExcludeCIDRs))
+	for _, raw := range vkExcludeCIDRs {
+		_, ipNet, err := net.ParseCIDR(raw)
+		if err != nil {
+			t.Fatalf("invalid CIDR %q in vkExcludeCIDRs: %v", raw, err)
+		}
+		nets = append(nets, ipNet)
+	}
+
+	publicDNSIPs := []string{
+		"1.1.1.1",
+		"1.0.0.1",
+		"8.8.8.8",
+		"8.8.4.4",
+		"77.88.8.8",
+		"77.88.8.1",
+		"9.9.9.9",
+		"213.180.193.1",
+	}
+
+	for _, rawIP := range publicDNSIPs {
+		ip := net.ParseIP(rawIP)
+		if ip == nil {
+			t.Fatalf("failed to parse test IP %q", rawIP)
+		}
+		for _, ipNet := range nets {
+			if ipNet.Contains(ip) {
+				t.Errorf("public DNS IP %s must not be excluded by vkExcludeCIDRs entry %s", rawIP, ipNet.String())
+			}
+		}
+	}
+}

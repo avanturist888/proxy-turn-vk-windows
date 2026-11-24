@@ -59,58 +59,35 @@ func WorkerGroup(
 		time.Sleep(1 * time.Second)
 	}
 
-	hash := tp.Hashes[hashIndex%len(tp.Hashes)]
-	shortHash := hash
-	if len(shortHash) > 8 {
-		shortHash = shortHash[:8]
-	}
-	log.Printf("[ГРУППА #%d] Запрос кредов (хеш: %s...)", groupID, shortHash)
+	const (
+		initialCredRetryWait   = 15 * time.Second
+		initialCredCaptchaWait = 65 * time.Second
+	)
 
 	credStreamID := groupID * 100
-	var creds *Credentials
-
-	// Retry-цикл: при получении капчи VK требует подождать ~60 секунд перед
-	// повторной попыткой. Без ретраев группа умирает на первой же капче и
-	// теряет 9 воркеров. Подсмотрено в PWDTT (client/core/group.go).
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		credsCtx, credsCancel := context.WithTimeout(context.Background(), 120*time.Second)
-		go func() {
-			select {
-			case <-ctx.Done():
-				credsCancel()
-			case <-credsCtx.Done():
-			}
-		}()
-		user, pass, turnURLs, err := GetCreds(credsCtx, hash, credStreamID)
-		credsCancel()
-		if err == nil {
-			creds = &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: credStreamID}
-			break
-		}
-		log.Printf("[ГРУППА #%d] Ошибка кредов: %v", groupID, err)
-		if strings.Contains(err.Error(), "FATAL_AUTH") || strings.Contains(err.Error(), "context canceled") {
-			return
-		}
-		wait := 15 * time.Second
-		if strings.Contains(err.Error(), "CAPTCHA_WAIT_REQUIRED") {
-			wait = 65 * time.Second
-		}
-		log.Printf("[ГРУППА #%d] Повторная попытка через %v...", groupID, wait)
-		select {
-		case <-time.After(wait):
-		case <-ctx.Done():
-			return
-		}
+	creds, activeHashIndex, ok := acquireInitialCreds(
+		ctx,
+		groupID,
+		tp.Hashes,
+		hashIndex,
+		credStreamID,
+		initialCredRetryWait,
+		initialCredCaptchaWait,
+		func(callCtx context.Context, hash string, streamID int) (string, string, []string, error) {
+			credsCtx, credsCancel := context.WithTimeout(callCtx, 120*time.Second)
+			defer credsCancel()
+			return GetCreds(credsCtx, hash, streamID)
+		},
+	)
+	if !ok {
+		return
 	}
 
 	// Регистрируем TURN IP-адреса для исключения из WG-маршрутизации
 	registerTurnExcludes(creds.TurnURLs)
 
 	log.Printf("[ГРУППА #%d] Креды OK, TURN: %v, %d воркеров", groupID, creds.TurnURLs, len(workerIDs))
-			emitEvent(Event{Type: EventEvent, Name: "vk_creds_ok", Data: fmt.Sprintf("group=%d urls=%d", groupID, len(creds.TurnURLs))})
+	emitEvent(Event{Type: EventEvent, Name: "vk_creds_ok", Data: fmt.Sprintf("group=%d urls=%d", groupID, len(creds.TurnURLs))})
 
 	var configRequestInFlight int32
 	var wg sync.WaitGroup
@@ -134,26 +111,38 @@ func WorkerGroup(
 		lastCredRefresh.Store(now)
 
 		getStreamCache(credStreamID).invalidate(credStreamID)
-		if GetVkAuthMode() == "account" {
-			InvalidateInjectedTurnCreds(hash)
-		}
 		// Hard timeout 35s — иначе зависший auth endpoint блокирует ретраи навсегда.
 		// От ctx ядра — чтобы Stop не ждал завершения зависшего запроса.
 		refreshCtx, refreshCancel := context.WithTimeout(ctx, 35*time.Second)
 		defer refreshCancel()
-		u, p, urls, refreshErr := GetCreds(refreshCtx, hash, credStreamID)
+		newCreds, refreshErr := refreshGroupCreds(
+			refreshCtx,
+			tp.Hashes,
+			&activeHashIndex,
+			credStreamID,
+			reason,
+			func(hash string) {
+				if GetVkAuthMode() == "account" {
+					InvalidateInjectedTurnCreds(hash)
+				}
+			},
+			GetCreds,
+			func(updated *Credentials) {
+				credsMu.Lock()
+				creds = updated
+				credsMu.Unlock()
+			},
+		)
 		if refreshErr != nil {
 			log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
 			return false
 		}
 
-		credsMu.Lock()
-		creds = &Credentials{User: u, Pass: p, TurnURLs: urls, CacheStreamID: credStreamID}
-		credsMu.Unlock()
 		// Новые креды могут прийти с другими TURN-серверами — их тоже нужно
 		// вывести из-под WG-маршрута, иначе трафик воркера зациклится в туннеле.
-		registerTurnExcludes(urls)
-		log.Printf("[TURN] Креды обновлены после %s, TURN urls=%d", reason, len(urls))
+		registerTurnExcludes(newCreds.TurnURLs)
+		log.Printf("[TURN] Креды обновлены после %s, хеш #%d/%d (%s...), TURN urls=%d",
+			reason, activeHashIndex+1, len(tp.Hashes), shortHashPrefix(tp.Hashes[activeHashIndex]), len(newCreds.TurnURLs))
 		return true
 	}
 
@@ -335,6 +324,176 @@ func WorkerGroup(
 
 	wg.Wait()
 	log.Printf("[ГРУППА #%d] Все воркеры группы завершились.", groupID)
+}
+
+type credsFetchFunc func(ctx context.Context, hash string, streamID int) (string, string, []string, error)
+
+func shortHashPrefix(hash string) string {
+	if len(hash) > 8 {
+		return hash[:8]
+	}
+	return hash
+}
+
+func normalizeHashIndex(index, n int) int {
+	if n <= 0 {
+		return 0
+	}
+	idx := index % n
+	if idx < 0 {
+		idx += n
+	}
+	return idx
+}
+
+// acquireInitialCreds obtains initial TURN credentials for a worker group.
+// When a hash returns CallUnavailableError and multiple hashes are configured,
+// it rotates immediately to the next hash until one succeeds or a full pass
+// over all hashes fails, sleeping retryWait between full passes.
+func acquireInitialCreds(
+	ctx context.Context,
+	groupID int,
+	hashes []string,
+	startIndex int,
+	streamID int,
+	retryWait time.Duration,
+	captchaWait time.Duration,
+	fetch credsFetchFunc,
+) (*Credentials, int, bool) {
+	if len(hashes) == 0 {
+		return nil, 0, false
+	}
+
+	activeIdx := normalizeHashIndex(startIndex, len(hashes))
+	deadTriedInPass := 0
+	log.Printf("[ГРУППА #%d] Запрос кредов (хеш: %s...)", groupID, shortHashPrefix(hashes[activeIdx]))
+
+	// Retry-цикл: при получении капчи VK требует подождать ~60 секунд перед
+	// повторной попыткой. Без ретраев группа умирает на первой же капче и
+	// теряет воркеров.
+	for {
+		if ctx.Err() != nil {
+			return nil, activeIdx, false
+		}
+
+		hash := hashes[activeIdx]
+		user, pass, turnURLs, err := fetch(ctx, hash, streamID)
+		if err == nil {
+			return &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: streamID}, activeIdx, true
+		}
+
+		if ctx.Err() != nil || strings.Contains(err.Error(), "FATAL_AUTH") || strings.Contains(err.Error(), "context canceled") {
+			log.Printf("[ГРУППА #%d] Ошибка кредов: %v", groupID, err)
+			return nil, activeIdx, false
+		}
+
+		if _, isDead := asCallUnavailableError(err); isDead && len(hashes) > 1 {
+			deadTriedInPass++
+			nextIdx := (activeIdx + 1) % len(hashes)
+			if deadTriedInPass < len(hashes) {
+				log.Printf("[ГРУППА #%d] Хеш %s... недоступен (%v), переключаемся на хеш #%d/%d (%s...)",
+					groupID, shortHashPrefix(hash), err, nextIdx+1, len(hashes), shortHashPrefix(hashes[nextIdx]))
+				activeIdx = nextIdx
+				continue
+			}
+			log.Printf("[ГРУППА #%d] Все %d хешей недоступны (последняя ошибка: %v), повторный проход через %v...",
+				groupID, len(hashes), err, retryWait)
+			activeIdx = nextIdx
+			deadTriedInPass = 0
+			select {
+			case <-time.After(retryWait):
+			case <-ctx.Done():
+				return nil, activeIdx, false
+			}
+			continue
+		}
+
+		log.Printf("[ГРУППА #%d] Ошибка кредов: %v", groupID, err)
+		deadTriedInPass = 0
+		wait := retryWait
+		if strings.Contains(err.Error(), "CAPTCHA_WAIT_REQUIRED") {
+			wait = captchaWait
+		}
+		log.Printf("[ГРУППА #%d] Повторная попытка через %v...", groupID, wait)
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil, activeIdx, false
+		}
+	}
+}
+
+// fetchCredsWithHashFailover refreshes TURN credentials starting from activeIndex.
+// If the active hash returns CallUnavailableError and multiple hashes exist,
+// it tries the remaining hashes in the same call and returns the succeeding index.
+func fetchCredsWithHashFailover(
+	ctx context.Context,
+	hashes []string,
+	activeIndex int,
+	streamID int,
+	reason string,
+	onBeforeAttempt func(hash string),
+	fetch credsFetchFunc,
+) (*Credentials, int, error) {
+	if len(hashes) == 0 {
+		return nil, 0, fmt.Errorf("no VK hashes configured")
+	}
+
+	idx := normalizeHashIndex(activeIndex, len(hashes))
+	var lastErr error
+	for tried := 0; tried < len(hashes); tried++ {
+		if ctx.Err() != nil {
+			return nil, idx, ctx.Err()
+		}
+		hash := hashes[idx]
+		if onBeforeAttempt != nil {
+			onBeforeAttempt(hash)
+		}
+		u, p, urls, err := fetch(ctx, hash, streamID)
+		if err == nil {
+			return &Credentials{User: u, Pass: p, TurnURLs: urls, CacheStreamID: streamID}, idx, nil
+		}
+		lastErr = err
+		if _, isDead := asCallUnavailableError(err); !isDead || len(hashes) <= 1 || tried == len(hashes)-1 {
+			return nil, idx, err
+		}
+		nextIdx := (idx + 1) % len(hashes)
+		log.Printf("[TURN] Хеш %s... недоступен при обновлении (%s): %v — пробуем хеш #%d/%d (%s...)",
+			shortHashPrefix(hash), reason, err, nextIdx+1, len(hashes), shortHashPrefix(hashes[nextIdx]))
+		idx = nextIdx
+	}
+	return nil, idx, lastErr
+}
+
+// refreshGroupCreds runs fetchCredsWithHashFailover, always persisting the rotated
+// activeHashIndex across failed refreshes while publishing new credentials only on success.
+func refreshGroupCreds(
+	ctx context.Context,
+	hashes []string,
+	activeHashIndex *int,
+	streamID int,
+	reason string,
+	onBeforeAttempt func(hash string),
+	fetch credsFetchFunc,
+	publish func(*Credentials),
+) (*Credentials, error) {
+	newCreds, newHashIndex, err := fetchCredsWithHashFailover(
+		ctx,
+		hashes,
+		*activeHashIndex,
+		streamID,
+		reason,
+		onBeforeAttempt,
+		fetch,
+	)
+	*activeHashIndex = newHashIndex
+	if err != nil {
+		return nil, err
+	}
+	if publish != nil {
+		publish(newCreds)
+	}
+	return newCreds, nil
 }
 
 // turnURLHost извлекает хост из TURN URL вида "turn:1.2.3.4:443",
