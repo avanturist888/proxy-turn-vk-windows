@@ -132,6 +132,10 @@ func (w *wailsLogWriter) Write(p []byte) (int, error) {
 func classifyLevel(msg string) string {
 	low := strings.ToLower(msg)
 	switch {
+	case strings.Contains(low, "[хеш vk]"):
+		// Пропущенный мёртвый хеш: подключение продолжается, но хеш стоит
+		// убрать. В тексте есть ошибка VK («error»), поэтому тег — первым.
+		return "WARN"
 	case strings.Contains(low, "fatal_auth") ||
 		strings.Contains(low, "ошибка") ||
 		strings.Contains(low, "error") ||
@@ -298,6 +302,8 @@ type pipelineState struct {
 	Failed     *string        `json:"failed,omitempty"`
 	TimedOut   bool           `json:"timedOut"`
 	TimeoutSec int            `json:"timeoutSec"`
+	// Reason — понятная причина ошибки для UI (пусто, пока ошибки нет).
+	Reason string `json:"reason,omitempty"`
 }
 
 // pipelineController следит за этапами подключения и останавливает туннель при ошибках/таймаутах.
@@ -316,6 +322,12 @@ type pipelineController struct {
 	sess     *coreSession
 	stopFunc func()
 	timer    *time.Timer
+	timerGen uint64
+	// emit — отправка событий в UI (runtime.EventsEmit; в тестах — заглушка).
+	emit func(ctx context.Context, name string, data ...interface{})
+	// hint — известная причина затянувшегося текущего этапа (например,
+	// ошибка DNS); попадает в Reason, если этап упадёт по таймауту.
+	hint string
 
 	done         bool // wg_up получен — этапы больше не отслеживаем
 	dtlsOK       bool // хотя бы один воркер прошёл DTLS
@@ -337,16 +349,23 @@ func newPipelineController(stopFunc func()) *pipelineController {
 		ctx:      ctx,
 		cancel:   cancel,
 		stopFunc: stopFunc,
+		emit:     runtime.EventsEmit,
 		state: pipelineState{
-			Visible:   true,
-			Current:   stepDNS,
+			Visible: true,
+			// stepStart, а не stepDNS: иначе pipeline_start не меняет этап и
+			// таймер DNS не взводится.
+			Current:   stepStart,
 			Completed: []string{},
 		},
 	}
 }
 
 func (pc *pipelineController) emitState(appCtx context.Context) {
-	runtime.EventsEmit(appCtx, "pipeline_state", pc.state)
+	pc.mu.Lock()
+	st := pc.state
+	st.Completed = append([]string(nil), pc.state.Completed...)
+	pc.mu.Unlock()
+	pc.emit(appCtx, "pipeline_state", st)
 }
 
 func (pc *pipelineController) isCompletedLocked(step connectionStep) bool {
@@ -369,31 +388,51 @@ func (pc *pipelineController) setCurrent(appCtx context.Context, step connection
 	}
 	pc.state.Current = step
 	pc.state.TimedOut = false
+	pc.hint = ""
 	pc.armTimeoutLocked(appCtx, step)
 	pc.mu.Unlock()
 	pc.emitState(appCtx)
 }
 
-func (pc *pipelineController) markCompleted(appCtx context.Context, step connectionStep) {
+// markCompleted отмечает этап пройденным. Возвращает true, если он отмечен
+// впервые.
+func (pc *pipelineController) markCompleted(appCtx context.Context, step connectionStep) bool {
 	pc.mu.Lock()
 	if pc.state.Failed != nil || pc.done || pc.isCompletedLocked(step) {
 		pc.mu.Unlock()
-		return
+		return false
 	}
 	pc.state.Completed = append(pc.state.Completed, string(step))
 	pc.mu.Unlock()
 	pc.emitState(appCtx)
+	return true
+}
+
+func (pc *pipelineController) isCompleted(step connectionStep) bool {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	return pc.isCompletedLocked(step)
+}
+
+// setHint запоминает причину, если схема всё ещё на этапе step.
+func (pc *pipelineController) setHint(step connectionStep, hint string) {
+	pc.mu.Lock()
+	if pc.state.Current == step {
+		pc.hint = hint
+	}
+	pc.mu.Unlock()
 }
 
 // markFailed фиксирует ошибку начального подключения и останавливает сессию.
 // После finish() — no-op (кроме фатальной авторизации, см. markFatal).
-func (pc *pipelineController) markFailed(appCtx context.Context, step connectionStep, timedOut bool, timeoutSec int, reason string) {
+// Возвращает true, если ошибка действительно перевела схему в failed.
+func (pc *pipelineController) markFailed(appCtx context.Context, step connectionStep, timedOut bool, timeoutSec int, reason string) bool {
 	pc.mu.Lock()
 	if pc.done {
 		pc.mu.Unlock()
-		return
+		return false
 	}
-	pc.failLocked(appCtx, step, timedOut, timeoutSec, reason)
+	return pc.failLocked(appCtx, step, timedOut, timeoutSec, reason)
 }
 
 // markFatal — ошибка авторизации (неверный/истёкший пароль): останавливаем
@@ -405,21 +444,30 @@ func (pc *pipelineController) markFatal(appCtx context.Context, reason string) {
 
 // failLocked — общая часть markFailed/markFatal. Вызывается с захваченным pc.mu
 // и освобождает его сам.
-func (pc *pipelineController) failLocked(appCtx context.Context, step connectionStep, timedOut bool, timeoutSec int, reason string) {
+func (pc *pipelineController) failLocked(appCtx context.Context, step connectionStep, timedOut bool, timeoutSec int, reason string) bool {
 	if pc.state.Failed != nil {
 		pc.mu.Unlock()
-		return
+		return false
 	}
 	failed := string(step)
 	pc.state.Failed = &failed
 	pc.state.TimedOut = timedOut
 	pc.state.TimeoutSec = timeoutSec
+	pc.state.Reason = reason
 	pc.state.Current = step
 	pc.stopTimerLocked()
 	pc.mu.Unlock()
 	pc.emitState(appCtx)
-	runtime.EventsEmit(appCtx, "log", "ERROR", fmt.Sprintf("[СХЕМА] Ошибка на этапе %s: %s", step, reason))
+	text := reason
+	if timedOut {
+		text = "таймаут этапа"
+		if reason != "" {
+			text += ": " + reason
+		}
+	}
+	pc.emit(appCtx, "log", "ERROR", fmt.Sprintf("[СХЕМА] Ошибка на этапе %s: %s", step, text))
 	go pc.stopFunc()
+	return true
 }
 
 // onDTLSResult учитывает результат DTLS-хендшейка воркера. Возвращает true,
@@ -453,6 +501,7 @@ func (pc *pipelineController) finish(appCtx context.Context) {
 }
 
 func (pc *pipelineController) stopTimerLocked() {
+	pc.timerGen++
 	if pc.timer != nil {
 		pc.timer.Stop()
 		pc.timer = nil
@@ -486,9 +535,20 @@ func (pc *pipelineController) armTimeoutLocked(appCtx context.Context, step conn
 		// плюс retry воркеров. 12с было мало на медленных/лоссовых каналах.
 		timeout = 40 * time.Second
 	}
+	gen := pc.timerGen
 	pc.timer = time.AfterFunc(timeout, func() {
-		pc.markFailed(appCtx, step, true, int(timeout.Seconds()), "таймаут этапа")
+		pc.onStepTimeout(appCtx, step, gen, timeout)
 	})
+}
+
+func (pc *pipelineController) onStepTimeout(appCtx context.Context, step connectionStep, gen uint64, timeout time.Duration) {
+	pc.mu.Lock()
+	if pc.timerGen != gen || pc.done || pc.state.Current != step {
+		pc.mu.Unlock()
+		return
+	}
+	hint := pc.hint
+	pc.failLocked(appCtx, step, true, int(timeout.Seconds()), hint)
 }
 
 func (pc *pipelineController) close() {
@@ -782,7 +842,7 @@ func (o *Orchestrator) forwardEvents(sess *coreSession) {
 			runtime.EventsEmit(o.appCtx, "error", ev.Msg)
 			runtime.EventsEmit(o.appCtx, "log", "ERROR", fmt.Sprintf("[ОШИБКА] %s", ev.Msg))
 		case core.EventEvent:
-			o.handlePipelineEvent(ev)
+			failed := o.handlePipelineEvent(ev)
 			if ev.Name == "wg_config" {
 				runtime.EventsEmit(o.appCtx, "log", "INFO", "[WG] Применение конфига...")
 				runtime.EventsEmit(o.appCtx, "log", "INFO", "[WG] Конфиг применён, туннель активен ✓")
@@ -797,6 +857,11 @@ func (o *Orchestrator) forwardEvents(sess *coreSession) {
 			if ev.Name == "fatal_auth" {
 				sess.fatal.Store(true)
 				runtime.EventsEmit(o.appCtx, "error", ev.Data)
+			}
+			if ev.Name == "vk_fatal" && failed {
+				// Все хеши VK мёртвы на начальном подключении: переподключение
+				// с теми же хешами бессмысленно, как и при неверном пароле.
+				sess.fatal.Store(true)
 			}
 			if ev.Name == "wg_up" {
 				sess.wasUp.Store(true)
@@ -918,24 +983,51 @@ func (o *Orchestrator) cancelReconnect() bool {
 	return true
 }
 
-func (o *Orchestrator) handlePipelineEvent(ev core.Event) {
+func (o *Orchestrator) handlePipelineEvent(ev core.Event) bool {
 	o.mu.Lock()
 	pc := o.pipeline
 	o.mu.Unlock()
 	if pc == nil {
-		return
+		return false
 	}
 	switch ev.Name {
 	case "pipeline_start":
 		pc.setCurrent(o.appCtx, stepDNS)
+	// VK ответил (успехом, капчей или ошибкой звонка) или хотя бы имя VK
+	// разрешилось — этап DNS пройден, ошибки дальше на него не списываем.
+	case "vk_start":
+		pc.markCompleted(o.appCtx, stepDNS)
+		// setCurrent игнорирует откат, если stepVK уже пройден, но вернёт
+		// схему со stepCaptcha на stepVK и снова взведёт таймер этапа.
+		pc.setCurrent(o.appCtx, stepVK)
+	case "dns_error":
+		pc.setHint(stepDNS, ev.Data)
+	case "vk_fatal":
+		pc.markCompleted(o.appCtx, stepDNS)
+		return pc.markFailed(o.appCtx, stepVK, false, 0, ev.Data)
 	case "vk_creds_ok":
+		pc.markCompleted(o.appCtx, stepDNS)
 		pc.markCompleted(o.appCtx, stepVK)
-		pc.setCurrent(o.appCtx, stepWrap)
-	case "captcha_required":
+		// WRAP обычно готов ещё до pipeline_start — тогда дальше сразу TURN,
+		// иначе схема осталась бы на пройденном этапе с его таймером.
+		if pc.isCompleted(stepWrap) {
+			pc.setCurrent(o.appCtx, stepTurn)
+		} else {
+			pc.setCurrent(o.appCtx, stepWrap)
+		}
+	case "captcha_required", "captcha_wait":
+		if pc.isCompleted(stepVK) {
+			// Первая группа уже получила креды и двигает схему дальше (TURN/DTLS):
+			// капча следующей группы не должна откатывать схему и снимать таймер.
+			return false
+		}
+		pc.markCompleted(o.appCtx, stepDNS)
 		pc.setCurrent(o.appCtx, stepCaptcha)
 	case "wrap_ready":
 		pc.markCompleted(o.appCtx, stepWrap)
-		pc.setCurrent(o.appCtx, stepTurn)
+		if pc.isCompleted(stepVK) {
+			pc.setCurrent(o.appCtx, stepTurn)
+		}
 	case "turn_allocated":
 		pc.markCompleted(o.appCtx, stepTurn)
 		pc.setCurrent(o.appCtx, stepDTLS)
@@ -968,6 +1060,7 @@ func (o *Orchestrator) handlePipelineEvent(ev core.Event) {
 		runtime.EventsEmit(o.appCtx, "log", "ERROR", "[СХЕМА] Ошибка авторизации: "+ev.Data)
 		pc.markFatal(o.appCtx, ev.Data)
 	}
+	return false
 }
 
 // Stop останавливает текущую сессию (если есть) и ЖДЁТ полного teardown.

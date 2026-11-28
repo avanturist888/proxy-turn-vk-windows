@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -92,76 +95,164 @@ func TestAcquireInitialCredsHashFailoverWrapAround(t *testing.T) {
 	}
 }
 
-func TestAcquireInitialCredsAllHashesDeadWaitsBetweenPassesAndStopsOnCancel(t *testing.T) {
-	hashes := []string{"deadhash0001", "deadhash0002"}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+// captureEvents перехватывает события ядра на время теста.
+func captureEvents(t *testing.T) func() []Event {
+	t.Helper()
+	var mu sync.Mutex
+	var got []Event
+	SetEmitEvent(func(ev Event) {
+		mu.Lock()
+		got = append(got, ev)
+		mu.Unlock()
+	})
+	t.Cleanup(func() { SetEmitEvent(nil) })
+	return func() []Event {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]Event(nil), got...)
+	}
+}
 
-	var tried []string
-	var callTimes []time.Time
-	retryWait := 40 * time.Millisecond
+func eventsNamed(evs []Event, name string) []Event {
+	var out []Event
+	for _, ev := range evs {
+		if ev.Name == name {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
 
+func TestAcquireInitialCredsSingleDeadHashFailsFast(t *testing.T) {
+	events := captureEvents(t)
+	calls := 0
+	start := time.Now()
 	creds, _, ok := acquireInitialCreds(
-		ctx,
+		context.Background(),
 		1,
-		hashes,
-		0,
-		100,
-		retryWait,
-		200*time.Millisecond,
-		func(_ context.Context, hash string, _ int) (string, string, []string, error) {
-			tried = append(tried, hash)
-			callTimes = append(callTimes, time.Now())
-			if len(tried) == 4 {
-				// Cancel during/after pass 2; select on retryWait should exit immediately.
-				cancel()
-			}
-			return "", "", nil, &CallUnavailableError{Code: 951, Message: "call ended"}
-		},
-	)
-
-	if ok || creds != nil {
-		t.Fatalf("expected failure on cancelled ctx, got ok=%v creds=%+v", ok, creds)
-	}
-	wantTried := []string{"deadhash0001", "deadhash0002", "deadhash0001", "deadhash0002"}
-	if !reflect.DeepEqual(tried, wantTried) {
-		t.Fatalf("tried hashes = %v, want %v", tried, wantTried)
-	}
-	passGap := callTimes[2].Sub(callTimes[1])
-	if passGap < 25*time.Millisecond {
-		t.Fatalf("expected wait between full dead-hash passes, got gap=%v", passGap)
-	}
-
-	// Verify context cancellation interrupts the inter-pass retry sleep promptly.
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	defer cancel2()
-	calls2 := 0
-	start2 := time.Now()
-	creds2, _, ok2 := acquireInitialCreds(
-		ctx2,
-		1,
-		hashes,
+		[]string{"deadhash1234"},
 		0,
 		100,
 		5*time.Second,
 		5*time.Second,
 		func(_ context.Context, _ string, _ int) (string, string, []string, error) {
-			calls2++
-			if calls2 == len(hashes) {
-				time.AfterFunc(20*time.Millisecond, cancel2)
-			}
-			return "", "", nil, &CallUnavailableError{Code: 951, Message: "call ended"}
+			calls++
+			return "", "", nil, &CallUnavailableError{Code: 951, Message: "Call not found"}
 		},
 	)
-	elapsed2 := time.Since(start2)
-	if ok2 || creds2 != nil {
-		t.Fatalf("expected cancel during retry sleep, got ok=%v creds=%+v", ok2, creds2)
+	elapsed := time.Since(start)
+
+	if ok || creds != nil {
+		t.Fatalf("expected fast failure, got ok=%v creds=%+v", ok, creds)
 	}
-	if calls2 != len(hashes) {
-		t.Fatalf("expected exactly one full pass (%d calls) before cancel, got %d", len(hashes), calls2)
+	if calls != 1 {
+		t.Fatalf("expected exactly 1 fetch, got %d", calls)
 	}
-	if elapsed2 >= time.Second {
-		t.Fatalf("context cancel did not interrupt retry sleep promptly: elapsed=%v", elapsed2)
+	if elapsed >= time.Second {
+		t.Fatalf("dead hash must not wait retryWait: elapsed=%v", elapsed)
+	}
+	fatal := eventsNamed(events(), "vk_fatal")
+	if len(fatal) != 1 {
+		t.Fatalf("expected one vk_fatal event, got %+v", events())
+	}
+	if !strings.Contains(fatal[0].Data, "deadhash…") || strings.Contains(fatal[0].Data, "deadhash1234") {
+		t.Fatalf("vk_fatal must name only the hash prefix, got %q", fatal[0].Data)
+	}
+}
+
+func TestAcquireInitialCredsAllHashesDeadFailsFast(t *testing.T) {
+	events := captureEvents(t)
+	hashes := []string{"deadhash0001", "otherdead002"}
+	var tried []string
+	start := time.Now()
+	creds, _, ok := acquireInitialCreds(
+		context.Background(),
+		1,
+		hashes,
+		0,
+		100,
+		5*time.Second,
+		5*time.Second,
+		func(_ context.Context, hash string, _ int) (string, string, []string, error) {
+			tried = append(tried, hash)
+			return "", "", nil, &CallUnavailableError{Code: 951, Message: "Call not found"}
+		},
+	)
+	if ok || creds != nil {
+		t.Fatalf("expected fast failure, got ok=%v creds=%+v", ok, creds)
+	}
+	if !reflect.DeepEqual(tried, hashes) {
+		t.Fatalf("expected one pass over all hashes, got %v", tried)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("all-dead pool must not wait retryWait: elapsed=%v", elapsed)
+	}
+	fatal := eventsNamed(events(), "vk_fatal")
+	if len(fatal) != 1 || !strings.Contains(fatal[0].Data, "deadhash…") || !strings.Contains(fatal[0].Data, "otherdea…") {
+		t.Fatalf("expected vk_fatal naming both prefixes, got %+v", events())
+	}
+}
+
+func TestAcquireInitialCredsDeadPlusHealthyHashSucceeds(t *testing.T) {
+	events := captureEvents(t)
+	creds, activeIdx, ok := acquireInitialCreds(
+		context.Background(),
+		1,
+		[]string{"deadhash1234", "goodhash5678"},
+		0,
+		100,
+		5*time.Second,
+		5*time.Second,
+		func(_ context.Context, hash string, _ int) (string, string, []string, error) {
+			if hash == "deadhash1234" {
+				return "", "", nil, &CallUnavailableError{Code: 951, Message: "Call not found"}
+			}
+			return "u", "p", []string{"turn:90.156.1.1:443"}, nil
+		},
+	)
+	if !ok || creds == nil || activeIdx != 1 {
+		t.Fatalf("expected failover to goodhash, got ok=%v idx=%d creds=%+v", ok, activeIdx, creds)
+	}
+	evs := events()
+	if fatal := eventsNamed(evs, "vk_fatal"); len(fatal) != 0 {
+		t.Fatalf("vk_fatal must not be emitted when failover succeeds: %+v", fatal)
+	}
+	if len(eventsNamed(evs, "vk_start")) == 0 {
+		t.Fatalf("expected vk_start when dead hash is skipped before next hash, got %+v", evs)
+	}
+}
+
+func TestAcquireInitialCredsDNSErrorEmitsDNSEvent(t *testing.T) {
+	events := captureEvents(t)
+	calls := 0
+	creds, _, ok := acquireInitialCreds(
+		context.Background(),
+		1,
+		[]string{"hash0001"},
+		0,
+		100,
+		5*time.Millisecond,
+		5*time.Millisecond,
+		func(_ context.Context, _ string, _ int) (string, string, []string, error) {
+			calls++
+			switch calls {
+			case 1:
+				return "", "", nil, fmt.Errorf("vk calls: %w", &net.DNSError{Err: "no such host", Name: "api.vk.example"})
+			case 2:
+				return "", "", nil, errors.New("temporary network timeout")
+			}
+			return "u", "p", []string{"turn:90.156.1.1:443"}, nil
+		},
+	)
+	if !ok || creds == nil {
+		t.Fatalf("expected success after retries, got ok=%v", ok)
+	}
+	evs := events()
+	if len(eventsNamed(evs, "dns_error")) != 1 {
+		t.Fatalf("expected one dns_error event, got %+v", evs)
+	}
+	if len(eventsNamed(evs, "vk_start")) != 1 {
+		t.Fatalf("expected vk_start after non-DNS error, got %+v", evs)
 	}
 }
 
@@ -192,6 +283,7 @@ func TestAcquireInitialCredsPreservesNonFailoverErrors(t *testing.T) {
 	})
 
 	t.Run("captcha_wait", func(t *testing.T) {
+		events := captureEvents(t)
 		var tried []string
 		captchaWait := 35 * time.Millisecond
 		start := time.Now()
@@ -220,6 +312,13 @@ func TestAcquireInitialCredsPreservesNonFailoverErrors(t *testing.T) {
 		}
 		if elapsed < 25*time.Millisecond {
 			t.Fatalf("expected captcha wait before retry, elapsed=%v", elapsed)
+		}
+		evs := events()
+		if len(eventsNamed(evs, "captcha_wait")) != 1 {
+			t.Fatalf("expected captcha_wait event on CAPTCHA_WAIT_REQUIRED, got %+v", evs)
+		}
+		if len(eventsNamed(evs, "vk_start")) != 1 {
+			t.Fatalf("expected vk_start event after captcha wait completes, got %+v", evs)
 		}
 	})
 
@@ -464,5 +563,24 @@ func TestRefreshGroupCredsPreservesIndexAfterTimeout(t *testing.T) {
 	}
 	if !reflect.DeepEqual(secondTried, []string{"hashB002"}) {
 		t.Fatalf("second refresh must start directly at B, tried=%v", secondTried)
+	}
+}
+
+func TestHashLabelMasksShortAndUTF8(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"deadhash1234", "deadhash…"},
+		{"abcdef", "abc…"},
+		{"a", "…"},
+		{"абвгдеёжзий", "абвгдеёж…"},
+		{"абвгде", "абв…"},
+		{"", "…"},
+	}
+	for _, tc := range cases {
+		if got := hashLabel(tc.in); got != tc.want {
+			t.Errorf("hashLabel(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

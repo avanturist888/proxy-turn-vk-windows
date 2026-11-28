@@ -7,6 +7,8 @@ export interface PipelineState {
   failed: ConnectionStep | null;
   timedOut: boolean;
   timeoutSec: number;
+  /** Понятная причина ошибки от backend (пусто, пока ошибки нет). */
+  reason: string;
 }
 
 const STEP_ORDER: ConnectionStep[] = ['dns', 'vk', 'captcha', 'wrap', 'turn', 'dtls', 'workers', 'wg', 'done'];
@@ -44,6 +46,7 @@ let state: PipelineState = {
   failed: null,
   timedOut: false,
   timeoutSec: 0,
+  reason: '',
 };
 
 const listeners = new Set<Listener>();
@@ -67,11 +70,18 @@ export const pipelineStore = {
       failed: null,
       timedOut: false,
       timeoutSec: 0,
+      reason: '',
     };
     notify();
   },
 
   hide: () => {
+    state = { ...state, visible: false };
+    notify();
+  },
+
+  hideIfNotFailed: () => {
+    if (state.failed) return;
     state = { ...state, visible: false };
     notify();
   },
@@ -93,11 +103,13 @@ export const pipelineStore = {
 
   currentDetail: (s: PipelineState): string => {
     if (s.failed) {
-      return s.timedOut
-        ? `Таймаут ${s.timeoutSec} с: ${STEP_LABEL[s.failed]}`
-        : `Ошибка: ${STEP_DETAIL[s.failed]}`;
+      if (s.timedOut) {
+        const head = `Таймаут ${s.timeoutSec} с: ${STEP_LABEL[s.failed]}`;
+        return s.reason ? `${head} — ${s.reason}` : head;
+      }
+      return s.reason || `Ошибка: ${STEP_DETAIL[s.failed]}`;
     }
-    if (s.current) return STEP_DETAIL[s.current];
+    if (s.current) return STEP_DETAIL[s.current] ?? 'Ожидание…';
     if (s.completed.includes('done')) return STEP_DETAIL.done;
     return 'Ожидание…';
   },

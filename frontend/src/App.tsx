@@ -41,6 +41,9 @@ function useWdttPaste() {
 
 function useWailsEvents() {
   useEffect(() => {
+    // Ошибка схемы останавливает подключение — показываем причину тостом,
+    // даже если пользователь не на вкладке логов. Один раз на ошибку.
+    let lastFailure = '';
     const offs = [
       EventsOn('log', (level: unknown, msg: unknown) => {
         logStore.push((level as LogLevel) ?? 'INFO', String(msg ?? ''));
@@ -53,22 +56,26 @@ function useWailsEvents() {
         if (s === 'running') { tunnelStore.set('connected'); logStore.push('INFO', '✓ Туннель активен'); }
         else if (s === 'connecting') { tunnelStore.set('connecting'); logStore.push('INFO', '⟳ Подключение...'); }
         else if (s === 'reconnecting') { tunnelStore.set('reconnecting'); logStore.push('WARN', '⟳ Обрыв — переподключение...'); pipelineStore.hide(); }
-        else if (s === 'stopped' || s === 'error' || s === 'disconnected') { tunnelStore.set('idle'); logStore.push('INFO', '— Отключено'); pipelineStore.hide(); }
+        else if (s === 'stopped' || s === 'error' || s === 'disconnected') { tunnelStore.set('idle'); logStore.push('INFO', '— Отключено'); pipelineStore.hideIfNotFailed(); }
       }),
       EventsOn('pipeline_state', (payload: unknown) => {
         const p = payload && typeof payload === 'object' ? payload : {};
-        pipelineStore.setFromBackend({
+        const next = {
           visible: Boolean((p as any).visible),
           current: (p as any).current ?? null,
           completed: Array.isArray((p as any).completed) ? (p as any).completed : [],
           failed: (p as any).failed ?? null,
           timedOut: Boolean((p as any).timedOut),
           timeoutSec: Number((p as any).timeoutSec ?? 0),
-        });
+          reason: String((p as any).reason ?? ''),
+        };
+        pipelineStore.setFromBackend(next);
+        const failure = next.failed ? pipelineStore.currentDetail(next) : '';
+        if (failure && failure !== lastFailure) toastStore.show(failure, 8000);
+        lastFailure = failure;
       }),
       EventsOn('event', (name: unknown) => {
         if (name === 'wg_config') tunnelStore.set('connected');
-        if (name === 'pipeline_start') pipelineStore.reset();
       }),
       EventsOn('vk_auth_required', (hash: unknown) => {
         logStore.push('WARN', `Требуется вход через VK для хеша: ${String(hash ?? '')}`);

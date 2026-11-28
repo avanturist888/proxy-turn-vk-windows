@@ -22,6 +22,15 @@ function notify() {
 }
 
 function assignKey(message: string, level: LogLevel): { key?: string; priority?: number } {
+  // Ошибки схемы и пропущенные мёртвые хеши — первыми: их текст может
+  // содержать WRAP/VK/TURN и иначе уйти под чужой ключ.
+  if (message.startsWith('[СХЕМА]')) {
+    return { key: 'pipeline_error', priority: 1 };
+  }
+  if (message.includes('[ХЕШ VK]')) {
+    const hash = message.match(/\(([^()]+…)\)/);
+    return { key: 'vk_warn' + (hash ? ':' + hash[1] : ''), priority: 1 };
+  }
   if (message.includes('[CORE] Воркеров:') || /Воркеров:\s*\d+/.test(message)) {
     return { key: '__workers__', priority: 0 };
   }
@@ -45,9 +54,6 @@ function assignKey(message: string, level: LogLevel): { key?: string; priority?:
   }
   if (message.includes('[СОСТОЯНИЕ]')) {
     return { key: 'state', priority: 1 };
-  }
-  if (message.startsWith('[СХЕМА]')) {
-    return { key: 'pipeline_error', priority: 1 };
   }
   if (message.includes('[ОШИБКА]')) {
     return { key: 'error_' + Math.random().toString(36).slice(2, 6), priority: 99 };

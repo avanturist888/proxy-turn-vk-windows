@@ -765,6 +765,10 @@ func requestWebViewCaptcha(streamID int, captchaErr *VkCaptchaError, mode string
 
 	// Если зарегистрирован хендлер (Wails режим), вызываем его синхронно
 	if WebViewCaptchaHandler != nil {
+		// Сообщаем схеме, что DNS пройден и идёт решение капчи — иначе
+		// 30-секундный таймер DNS/VK оборвёт ручное решение капчи.
+		emitEvent(Event{Type: EventEvent, Name: "captcha_wait", Data: ""})
+		defer emitEvent(Event{Type: EventEvent, Name: "vk_start", Data: ""})
 		waitCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		type handlerResult struct {

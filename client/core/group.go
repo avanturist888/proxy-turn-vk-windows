@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand"
@@ -141,8 +142,8 @@ func WorkerGroup(
 		// Новые креды могут прийти с другими TURN-серверами — их тоже нужно
 		// вывести из-под WG-маршрута, иначе трафик воркера зациклится в туннеле.
 		registerTurnExcludes(newCreds.TurnURLs)
-		log.Printf("[TURN] Креды обновлены после %s, хеш #%d/%d (%s...), TURN urls=%d",
-			reason, activeHashIndex+1, len(tp.Hashes), shortHashPrefix(tp.Hashes[activeHashIndex]), len(newCreds.TurnURLs))
+		log.Printf("[TURN] Креды обновлены после %s, хеш #%d/%d (%s), TURN urls=%d",
+			reason, activeHashIndex+1, len(tp.Hashes), hashLabel(tp.Hashes[activeHashIndex]), len(newCreds.TurnURLs))
 		return true
 	}
 
@@ -328,13 +329,6 @@ func WorkerGroup(
 
 type credsFetchFunc func(ctx context.Context, hash string, streamID int) (string, string, []string, error)
 
-func shortHashPrefix(hash string) string {
-	if len(hash) > 8 {
-		return hash[:8]
-	}
-	return hash
-}
-
 func normalizeHashIndex(index, n int) int {
 	if n <= 0 {
 		return 0
@@ -347,9 +341,12 @@ func normalizeHashIndex(index, n int) int {
 }
 
 // acquireInitialCreds obtains initial TURN credentials for a worker group.
-// When a hash returns CallUnavailableError and multiple hashes are configured,
-// it rotates immediately to the next hash until one succeeds or a full pass
-// over all hashes fails, sleeping retryWait between full passes.
+// Each attempt is one failover pass over the hash pool (see
+// fetchCredsWithHashFailover): dead hashes (CallUnavailableError) are skipped
+// immediately. If every hash in the pool is dead, it emits vk_fatal and gives
+// up at once — VK answered definitively, retrying cannot help. Transient
+// errors are retried on the same hash after retryWait (captchaWait for
+// captcha lockouts).
 func acquireInitialCreds(
 	ctx context.Context,
 	groupID int,
@@ -365,8 +362,7 @@ func acquireInitialCreds(
 	}
 
 	activeIdx := normalizeHashIndex(startIndex, len(hashes))
-	deadTriedInPass := 0
-	log.Printf("[ГРУППА #%d] Запрос кредов (хеш: %s...)", groupID, shortHashPrefix(hashes[activeIdx]))
+	log.Printf("[ГРУППА #%d] Запрос кредов (хеш: %s)", groupID, hashLabel(hashes[activeIdx]))
 
 	// Retry-цикл: при получении капчи VK требует подождать ~60 секунд перед
 	// повторной попыткой. Без ретраев группа умирает на первой же капче и
@@ -376,10 +372,10 @@ func acquireInitialCreds(
 			return nil, activeIdx, false
 		}
 
-		hash := hashes[activeIdx]
-		user, pass, turnURLs, err := fetch(ctx, hash, streamID)
+		creds, idx, err := fetchCredsWithHashFailover(ctx, hashes, activeIdx, streamID, "начальный запрос", nil, fetch)
+		activeIdx = idx
 		if err == nil {
-			return &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: streamID}, activeIdx, true
+			return creds, activeIdx, true
 		}
 
 		if ctx.Err() != nil || strings.Contains(err.Error(), "FATAL_AUTH") || strings.Contains(err.Error(), "context canceled") {
@@ -387,32 +383,27 @@ func acquireInitialCreds(
 			return nil, activeIdx, false
 		}
 
-		if _, isDead := asCallUnavailableError(err); isDead && len(hashes) > 1 {
-			deadTriedInPass++
-			nextIdx := (activeIdx + 1) % len(hashes)
-			if deadTriedInPass < len(hashes) {
-				log.Printf("[ГРУППА #%d] Хеш %s... недоступен (%v), переключаемся на хеш #%d/%d (%s...)",
-					groupID, shortHashPrefix(hash), err, nextIdx+1, len(hashes), shortHashPrefix(hashes[nextIdx]))
-				activeIdx = nextIdx
-				continue
-			}
-			log.Printf("[ГРУППА #%d] Все %d хешей недоступны (последняя ошибка: %v), повторный проход через %v...",
-				groupID, len(hashes), err, retryWait)
-			activeIdx = nextIdx
-			deadTriedInPass = 0
-			select {
-			case <-time.After(retryWait):
-			case <-ctx.Done():
-				return nil, activeIdx, false
-			}
-			continue
+		if _, isDead := asCallUnavailableError(err); isDead {
+			// fetchCredsWithHashFailover возвращает CallUnavailableError,
+			// только когда мёртвы все хеши пула: VK ответил окончательно,
+			// повторы не помогут.
+			msg := deadHashesMessage(hashes)
+			log.Printf("[ГРУППА #%d] Ошибка кредов: %s (%v)", groupID, msg, err)
+			emitEvent(Event{Type: EventEvent, Name: "vk_fatal", Data: msg})
+			return nil, activeIdx, false
 		}
 
 		log.Printf("[ГРУППА #%d] Ошибка кредов: %v", groupID, err)
-		deadTriedInPass = 0
 		wait := retryWait
-		if strings.Contains(err.Error(), "CAPTCHA_WAIT_REQUIRED") {
+		isCaptchaWait := strings.Contains(err.Error(), "CAPTCHA_WAIT_REQUIRED")
+		if isCaptchaWait {
 			wait = captchaWait
+			emitEvent(Event{Type: EventEvent, Name: "captcha_wait", Data: ""})
+		} else if isDNSLookupError(err) {
+			emitEvent(Event{Type: EventEvent, Name: "dns_error", Data: "не удалось получить адрес VK через DNS — проверьте подключение к сети и DNS"})
+		} else {
+			// Имя VK разрешилось, ошибка дальше по цепочке — этап DNS пройден.
+			emitEvent(Event{Type: EventEvent, Name: "vk_start", Data: ""})
 		}
 		log.Printf("[ГРУППА #%d] Повторная попытка через %v...", groupID, wait)
 		select {
@@ -420,12 +411,54 @@ func acquireInitialCreds(
 		case <-ctx.Done():
 			return nil, activeIdx, false
 		}
+		if isCaptchaWait {
+			// Пауза капчи завершена — возвращаем схему к запросу VK и снова взводим таймер.
+			emitEvent(Event{Type: EventEvent, Name: "vk_start", Data: ""})
+		}
 	}
 }
 
-// fetchCredsWithHashFailover refreshes TURN credentials starting from activeIndex.
+// hashLabel — безопасная подпись хеша для пользователя: максимум 8 рун,
+// короткие строки также маскируются (половина рун + многоточие), без разрыва UTF-8.
+func hashLabel(hash string) string {
+	r := []rune(hash)
+	if len(r) <= 1 {
+		return "…"
+	}
+	if len(r) > 8 {
+		return string(r[:8]) + "…"
+	}
+	return string(r[:len(r)/2]) + "…"
+}
+
+// deadHashesMessage — действие для пользователя, когда все хеши пула
+// отвечают «звонок не найден».
+func deadHashesMessage(hashes []string) string {
+	if len(hashes) == 1 {
+		return fmt.Sprintf("Ссылка VK (%s) не найдена или удалена — замените или удалите хеш в настройках", hashLabel(hashes[0]))
+	}
+	labels := make([]string, len(hashes))
+	for i, h := range hashes {
+		labels[i] = hashLabel(h)
+	}
+	return fmt.Sprintf("Ссылки VK (%s) не найдены или удалены — замените хеши в настройках", strings.Join(labels, ", "))
+}
+
+// isDNSLookupError — ошибка разрешения имени VK. Часть путей оборачивает
+// ошибку через %v, поэтому проверяем и текст.
+func isDNSLookupError(err error) bool {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	s := err.Error()
+	return strings.Contains(s, "lookup ") || strings.Contains(s, "no such host")
+}
+
+// fetchCredsWithHashFailover fetches TURN credentials starting from activeIndex.
 // If the active hash returns CallUnavailableError and multiple hashes exist,
 // it tries the remaining hashes in the same call and returns the succeeding index.
+// A CallUnavailableError is returned only when every hash in the pool is dead.
 func fetchCredsWithHashFailover(
 	ctx context.Context,
 	hashes []string,
@@ -458,8 +491,14 @@ func fetchCredsWithHashFailover(
 			return nil, idx, err
 		}
 		nextIdx := (idx + 1) % len(hashes)
-		log.Printf("[TURN] Хеш %s... недоступен при обновлении (%s): %v — пробуем хеш #%d/%d (%s...)",
-			shortHashPrefix(hash), reason, err, nextIdx+1, len(hashes), shortHashPrefix(hashes[nextIdx]))
+		// VK уже ответил на первый хеш — этап DNS пройден, сообщаем схеме до
+		// обращения к следующему хешу, чтобы медленный запасной запрос не
+		// упал по ложному таймауту DNS.
+		emitEvent(Event{Type: EventEvent, Name: "vk_start", Data: ""})
+		// Тег [ХЕШ VK] — предупреждение (classifyLevel в backend): подключение
+		// продолжается на другом хеше, но мёртвый хеш стоит убрать.
+		log.Printf("[ХЕШ VK] Ссылка VK (%s) не найдена или удалена (%v) — пропущена (%s), пробуем хеш #%d/%d (%s); удалите её в настройках",
+			hashLabel(hash), err, reason, nextIdx+1, len(hashes), hashLabel(hashes[nextIdx]))
 		idx = nextIdx
 	}
 	return nil, idx, lastErr

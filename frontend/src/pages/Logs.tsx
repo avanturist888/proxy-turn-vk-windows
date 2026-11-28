@@ -26,7 +26,13 @@ const MINI_COLORS: Record<string, string> = {
   captcha_start: 'var(--text)',
   captcha_solve: 'var(--text)',
   captcha: 'var(--text)',
+  pipeline_error: LEVEL_COLOR.ERROR,
 };
+
+function miniColor(key: string): string {
+  if (key.startsWith('vk_warn')) return LEVEL_COLOR.WARN;
+  return MINI_COLORS[key] || 'var(--text)';
+}
 
 function miniEntry(entry: LogEntry): LogEntry {
   const msg = entry.message;
@@ -77,7 +83,7 @@ function miniEntry(entry: LogEntry): LogEntry {
   if (msg.startsWith('[СХЕМА]')) {
     return { ...entry, message: msg };
   }
-  if (kv === 'pipeline_error') {
+  if (kv === 'pipeline_error' || kv.startsWith('vk_warn')) {
     return { ...entry, message: msg };
   }
   // fallback
@@ -89,7 +95,7 @@ export default function Logs() {
   const [filter, setFilter] = useState<Filter>('MINI');
   const [search, setSearch] = useState('');
   const [entries, setEntries] = useState<LogEntry[]>([]);
-  const [pipeline, setPipeline] = useState<PipelineState>({ visible: false, current: null, completed: [], failed: null, timedOut: false, timeoutSec: 0 });
+  const [pipeline, setPipeline] = useState<PipelineState>({ visible: false, current: null, completed: [], failed: null, timedOut: false, timeoutSec: 0, reason: '' });
   const bottomRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const autoScroll = useRef(true);
@@ -267,7 +273,7 @@ export default function Logs() {
               {visible.map(e => (
                 <div key={e.id} className="lg-mini-row">
                   <span className="lg-mini-arrow">{'>'}</span>
-                  <span className="lg-mini-msg" style={{ color: MINI_COLORS[e.key || ''] || 'var(--text)' }}>{e.message}</span>
+                  <span className="lg-mini-msg" style={{ color: miniColor(e.key || '') }}>{e.message}</span>
                   {e.count > 1 && <span className="lg-mini-badge">{'\u00d7'}{e.count}</span>}
                 </div>
               ))}
