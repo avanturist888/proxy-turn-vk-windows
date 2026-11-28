@@ -56,9 +56,28 @@ func (a *App) connectIfRequested() {
 	go func() {
 		if err := a.orch.SwitchTo(name); err == errNoLastParams {
 			// Параметров ещё нет — пусть подключит окно, как кнопкой. Окно
-			// в этот момент может быть ещё не загружено, поэтому не событие,
-			// а флаг: окно забирает его при загрузке (TakeConnectRequest).
+			// в этот момент может быть ещё не загружено, поэтому ставим флаг
+			// (TakeConnectRequest) и одновременно шлём событие на случай, если
+			// окно уже смонтировалось до этой горутины.
+			// Названный сервер сначала делаем выбранным — если профиль не
+			// найден или не сохранился, не подменяем его другим сервером.
+			target := ""
+			if name != "" {
+				var found bool
+				target, found = findProfile(a.profileInfos(), name)
+				if !found {
+					log.Printf("[CTL] Подключение при запуске: нет профиля %q", name)
+					return
+				}
+				if err := a.orch.SelectProfile(target); err != nil {
+					log.Printf("[CTL] Подключение при запуске: %v", err)
+					return
+				}
+			}
 			a.uiConnectRequested.Store(true)
+			if a.ctx != nil {
+				runtime.EventsEmit(a.ctx, "startup_request_connect")
+			}
 		} else if err != nil {
 			log.Printf("[CTL] Подключение при запуске не удалось: %v", err)
 		}
@@ -69,6 +88,20 @@ func (a *App) connectIfRequested() {
 // при запуске (консольная утилита, установщик). Флаг одноразовый.
 func (a *App) TakeConnectRequest() bool {
 	return a.uiConnectRequested.Swap(false)
+}
+
+// GetLastSelectedProfile — имя ручного профиля из profiles/, выбранного для
+// подключения (последнее ручное подключение или `wdtt select`). Для профиля
+// подписки (PeerAddr != "") возвращает пустую строку, чтобы окно сохранило
+// собственный выбор подписки в localStorage.
+func (a *App) GetLastSelectedProfile() string {
+	if a.orch == nil {
+		return ""
+	}
+	if p, ok := a.orch.LastParams(); ok && p.PeerAddr == "" {
+		return p.Profile
+	}
+	return ""
 }
 
 func (a *App) profileInfos() []control.ProfileInfo {
@@ -153,12 +186,25 @@ func (a *App) handleControl(req control.Request) control.Response {
 		runtime.EventsEmit(a.ctx, "log", "INFO", "[CTL] Команда из консоли: "+req.Cmd+" "+target)
 		if err := a.orch.SwitchTo(target); err != nil {
 			if err == errNoLastParams && req.Cmd == control.CmdStart {
-				runtime.EventsEmit(a.ctx, "tray_request_connect")
+				runtime.EventsEmit(a.ctx, "tray_request_connect", target)
 				return ok("подключаю из окна (параметров прошлого подключения ещё нет)")
 			}
 			return fail(err.Error())
 		}
 		return ok("подключаюсь к " + displayName(profiles, target))
+
+	case control.CmdSelect:
+		if strings.TrimSpace(req.Profile) == "" {
+			return fail("укажите сервер: wdtt select <сервер> — список: wdtt servers")
+		}
+		name, found := findProfile(profiles, req.Profile)
+		if !found {
+			return fail("нет сервера «" + req.Profile + "» — список: wdtt servers")
+		}
+		if err := a.orch.SelectProfile(name); err != nil {
+			return fail(err.Error())
+		}
+		return ok("выбран сервер " + displayName(profiles, name))
 
 	case control.CmdStop:
 		a.orch.Stop()

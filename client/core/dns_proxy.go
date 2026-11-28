@@ -1,7 +1,9 @@
 package core
 
 import (
+	"encoding/binary"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"net"
 	"strings"
@@ -50,6 +52,10 @@ type dnsProxy struct {
 	// (перед отправкой на upstream через туннель). Должен вернуть список
 	// резолвнутых IP — excluder добавит /32 маршруты для них.
 	onExcludedDomain func(hostname string) []net.IP
+	// isExcludedDomain — матчит ли домен исключения (в т.ч. когда
+	// onExcludedDomain не смог его зарезолвить). Таким доменам синтетический
+	// IPv4 не выдаётся: их трафик должен идти мимо туннеля.
+	isExcludedDomain func(hostname string) bool
 }
 
 // newDNSProxy создаёт прокси с заданным режимом (UDP) и upstream-ами.
@@ -76,6 +82,13 @@ func (p *dnsProxy) SetExcludedDomainHandler(fn func(hostname string) []net.IP) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.onExcludedDomain = fn
+}
+
+// SetExcludedDomainMatcher задаёт проверку «домен в исключениях».
+func (p *dnsProxy) SetExcludedDomainMatcher(fn func(hostname string) bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.isExcludedDomain = fn
 }
 
 // SetCaptiveUpstreamHandler задаёт источник атомарного snapshot'а сетевого DNS.
@@ -176,7 +189,9 @@ func (p *dnsProxy) serve() {
 			return
 		}
 		p.queries.Add(1)
-		go p.handleQuery(buf[:n:n], addr)
+		// Копия: buf переиспользуется следующим ReadFrom, а handleQuery
+		// работает параллельно.
+		go p.handleQuery(append([]byte(nil), buf[:n]...), addr)
 	}
 }
 
@@ -205,6 +220,7 @@ func (p *dnsProxy) handleQuery(query []byte, clientAddr net.Addr) {
 	// /32 маршруты добавлены, можно просто форвардить запрос как обычно.
 	p.mu.Lock()
 	handler := p.onExcludedDomain
+	matcher := p.isExcludedDomain
 	listener := p.listener
 	p.mu.Unlock()
 
@@ -240,6 +256,8 @@ func (p *dnsProxy) handleQuery(query []byte, clientAddr net.Addr) {
 
 	upstream := p.selectUpstream()
 
+	fakeDomain := fakeACandidate(query, qtype, upstream.captive, matcher)
+
 	type result struct {
 		server string
 		resp   []byte
@@ -264,6 +282,11 @@ func (p *dnsProxy) handleQuery(query []byte, clientAddr net.Addr) {
 		case r := <-ch:
 			pending--
 			if r.err == nil {
+				if fakeDomain != "" && isDNSNoData(r.resp) {
+					if fake := p.ipv6OnlyFakeA(query, fakeDomain, r.server, upstream.sourceIP); fake != nil {
+						r.resp = fake
+					}
+				}
 				p.responses.Add(1)
 				p.mu.Lock()
 				listener := p.listener
@@ -295,7 +318,15 @@ func (p *dnsProxy) forward(query []byte, server string) ([]byte, error) {
 // прежний fallback на автоматический выбор. В captive-режиме sourceIP обязателен
 // и fallback запрещён: запрос либо привязан к физическому интерфейсу, либо падает.
 func (p *dnsProxy) forwardDNS(query []byte, server, sourceIP string, captive bool) ([]byte, error) {
-	rAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(server, "53"))
+	return p.forwardDNSTimeout(query, server, sourceIP, captive, p.timeout)
+}
+
+func (p *dnsProxy) forwardDNSTimeout(query []byte, server, sourceIP string, captive bool, timeout time.Duration) ([]byte, error) {
+	addr := server
+	if _, _, err := net.SplitHostPort(server); err != nil {
+		addr = net.JoinHostPort(server, "53") // обычный случай: адрес без порта
+	}
+	rAddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +352,7 @@ func (p *dnsProxy) forwardDNS(query []byte, server, sourceIP string, captive boo
 	}
 	defer upstream.Close()
 
-	upstream.SetDeadline(time.Now().Add(p.timeout))
+	upstream.SetDeadline(time.Now().Add(timeout))
 	if _, err := upstream.Write(query); err != nil {
 		return nil, fmt.Errorf("write %s: %w", server, err)
 	}
@@ -393,6 +424,126 @@ func dnsQueryType(query []byte) (uint16, bool) {
 	return 0, false
 }
 
+// Домены только с IPv6. Туннель несёт IPv4, поэтому на A-запрос к такому
+// домену upstream отвечает NOERROR без записей, и приложения, которые не
+// пробуют AAAA (или у которых нет IPv6-маршрута), не могут подключиться.
+// Прокси отвечает на такой A-запрос детерминированным адресом из
+// 198.18.0.0/15 (RFC 2544, не маршрутизируется в интернете): трафик к нему
+// уходит в туннель по маршруту по умолчанию.
+const (
+	fakeIPv4TTL          = 60 // с
+	fakeIPv4ProbeTimeout = 3 * time.Second
+)
+
+// fakeACandidate — домен, которому можно выдать синтетический IPv4, или "".
+// Только A-запрос через туннель (не captive: там DNS физической сети и
+// туннель мёртв) и только домен вне исключений (его трафик идёт мимо
+// туннеля, синтетический адрес увёл бы его в туннель).
+func fakeACandidate(query []byte, qtype uint16, captive bool, excluded func(string) bool) string {
+	if qtype != dnsTypeA || captive {
+		return ""
+	}
+	d := extractDNSQueryDomain(query)
+	if d == "" || (excluded != nil && excluded(d)) {
+		return ""
+	}
+	return d
+}
+
+// ipv6OnlyFakeA спрашивает у того же upstream AAAA для домена и, если у него
+// есть настоящая AAAA-запись, возвращает A-ответ с синтетическим IPv4.
+// Иначе (NXDOMAIN, нет AAAA, только CNAME, ошибка, таймаут) — nil, и клиент
+// получает исходный ответ upstream.
+func (p *dnsProxy) ipv6OnlyFakeA(query []byte, domain, server, sourceIP string) []byte {
+	off, ok := dnsQTypeOffset(query)
+	if !ok {
+		return nil
+	}
+	aaaa := append([]byte(nil), query...)
+	binary.BigEndian.PutUint16(aaaa[off:], dnsTypeAAAA)
+	timeout := p.timeout
+	if timeout > fakeIPv4ProbeTimeout {
+		timeout = fakeIPv4ProbeTimeout
+	}
+	resp, err := p.forwardDNSTimeout(aaaa, server, sourceIP, false, timeout)
+	if err != nil || !hasRecordOfType(resp, dnsTypeAAAA) {
+		return nil
+	}
+	ip := fakeIPv4ForDomain(domain)
+	log.Printf("[DNS] %s: только IPv6 — отвечаю синтетическим IPv4 %s", domain, ip)
+	return buildDNSResponseWithATTL(query, []net.IP{ip}, fakeIPv4TTL)
+}
+
+// fakeIPv4ForDomain — адрес из 198.18.0.0/15 по FNV-1a имени домена;
+// последний октет 1..254.
+func fakeIPv4ForDomain(domain string) net.IP {
+	h := fnv.New32a()
+	h.Write([]byte(strings.ToLower(strings.TrimSuffix(domain, "."))))
+	const perSecond = 256 * 254
+	n := h.Sum32() % (2 * perSecond)
+	rem := n % perSecond
+	return net.IPv4(198, byte(18+n/perSecond), byte(rem/254), byte(rem%254+1)).To4()
+}
+
+// isDNSNoData — успешный (NOERROR), не обрезанный (TC=0) ответ без
+// A-записей в Answer. CNAME-цепочка без A тоже NODATA для A-запроса.
+func isDNSNoData(resp []byte) bool {
+	if len(resp) < 12 || resp[2]&0x80 == 0 || resp[2]&0x02 != 0 || resp[3]&0x0F != 0 {
+		return false
+	}
+	return !hasRecordOfType(resp, dnsTypeA)
+}
+
+// hasRecordOfType — успешный ответ, в Answer которого есть настоящая запись
+// типа typ (класс IN, 4 байта для A, 16 для AAAA), а не только CNAME.
+func hasRecordOfType(resp []byte, typ uint16) bool {
+	want := 4
+	if typ == dnsTypeAAAA {
+		want = 16
+	}
+	if len(resp) < 12 || resp[2]&0x80 == 0 || resp[3]&0x0F != 0 {
+		return false
+	}
+	qd := int(binary.BigEndian.Uint16(resp[4:6]))
+	an := int(binary.BigEndian.Uint16(resp[6:8]))
+	off := 12
+	for i := 0; i < qd; i++ {
+		if off = skipDNSName(resp, off); off < 0 || off+4 > len(resp) {
+			return false
+		}
+		off += 4
+	}
+	for i := 0; i < an; i++ {
+		if off = skipDNSName(resp, off); off < 0 || off+10 > len(resp) {
+			return false
+		}
+		rt := binary.BigEndian.Uint16(resp[off:])
+		class := binary.BigEndian.Uint16(resp[off+2:])
+		rdlen := int(binary.BigEndian.Uint16(resp[off+8:]))
+		off += 10
+		if off+rdlen > len(resp) {
+			return false
+		}
+		if rt == typ && class == 1 && rdlen == want {
+			return true
+		}
+		off += rdlen
+	}
+	return false
+}
+
+// dnsQTypeOffset — смещение QTYPE первого вопроса запроса.
+func dnsQTypeOffset(query []byte) (int, bool) {
+	if len(query) < 13 {
+		return 0, false
+	}
+	off := skipDNSName(query, 12)
+	if off < 0 || off+2 > len(query) {
+		return 0, false
+	}
+	return off, true
+}
+
 // buildDNSResponseWithA собирает минимальный DNS-ответ с A-записями
 // на основе исходного запроса. Используется для исключённых доменов,
 // резолвленных через оригинальный DNS — чтобы клиент получил ответ сразу,
@@ -402,6 +553,10 @@ func dnsQueryType(query []byte) (uint16, bool) {
 // RCODE=0. QDCOUNT=1 (echo question), ANCOUNT — число IPv4-адресов.
 // Без IPv4-адресов — ответ без записей (NODATA), как на AAAA.
 func buildDNSResponseWithA(query []byte, ips []net.IP) []byte {
+	return buildDNSResponseWithATTL(query, ips, 300)
+}
+
+func buildDNSResponseWithATTL(query []byte, ips []net.IP, ttl uint32) []byte {
 	if len(query) < 13 {
 		return nil
 	}
@@ -459,8 +614,8 @@ func buildDNSResponseWithA(query []byte, ips []net.IP) []byte {
 		resp = append(resp, 0x00, 0x01)
 		// CLASS = IN (1)
 		resp = append(resp, 0x00, 0x01)
-		// TTL = 300 (5 минут)
-		resp = append(resp, 0x00, 0x00, 0x01, 0x2C)
+		// TTL
+		resp = binary.BigEndian.AppendUint32(resp, ttl)
 		// RDLENGTH = 4
 		resp = append(resp, 0x00, 0x04)
 		// RDATA = IPv4 address

@@ -42,16 +42,59 @@ func lastParamsPath() string { return filepath.Join(configDir(), "last_connect.j
 // по ним консольная утилита переключает сервер и подключается при запуске.
 func (o *Orchestrator) rememberParams(p ConnectParams) {
 	o.mu.Lock()
+	defer o.mu.Unlock()
 	o.lastParams = p
 	o.hasLastParams = true
-	o.mu.Unlock()
-	b, err := json.MarshalIndent(p, "", " ")
-	if err == nil {
-		err = os.WriteFile(lastParamsPath(), b, 0600)
-	}
-	if err != nil {
+	if err := writeLastParams(p); err != nil {
 		log.Printf("[CTL] Не удалось сохранить параметры подключения: %v", err)
 	}
+}
+
+// writeLastParams пишет last_connect.json атомарно (свой временный файл +
+// rename): консольная утилита и окно не увидят файл, записанный наполовину.
+// Вызывается под o.mu, чтобы записи из rememberParams и SelectProfile не
+// перемешались.
+func writeLastParams(p ConnectParams) error {
+	b, err := json.MarshalIndent(p, "", " ")
+	if err != nil {
+		return err
+	}
+	return control.WriteFileAtomic(lastParamsPath(), b)
+}
+
+var errSelectWhileRunning = errors.New("туннель активен — чтобы сменить сервер, используйте wdtt switch")
+
+// SelectProfile делает профиль name выбранным для следующего подключения, не
+// поднимая туннель: окно покажет его выбранным, а «Подключить», `wdtt start`
+// и подключение при запуске пойдут на него. Пока туннель активен, выбор
+// запрещён — работающий туннель переключает SwitchTo.
+func (o *Orchestrator) SelectProfile(name string) error {
+	if _, err := loadProfile(name); err != nil {
+		return fmt.Errorf("нет профиля %q", name)
+	}
+	// Профиль из profiles/: разовые данные подписки (даже одноимённой)
+	// сбрасываем — подключение пойдёт на сервер из файла профиля.
+	base, _ := o.LastParams()
+	p := manualParams(base, name)
+	o.mu.Lock()
+	if o.sess != nil || o.reconnectPending {
+		o.mu.Unlock()
+		return errSelectWhileRunning
+	}
+	err := writeLastParams(p)
+	if err == nil {
+		o.lastParams = p
+		o.hasLastParams = true
+	}
+	o.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("не удалось сохранить выбор сервера: %w", err)
+	}
+	log.Printf("[CTL] Выбран профиль %s (без подключения)", name)
+	if o.appCtx != nil {
+		runtime.EventsEmit(o.appCtx, "profile_switched", name)
+	}
+	return nil
 }
 
 // LastParams — параметры последнего подключения (из памяти или с диска).
@@ -82,10 +125,25 @@ func paramsForProfile(base ConnectParams, name string) ConnectParams {
 	if name == base.Profile && base.PeerAddr != "" {
 		return p // тот же профиль подписки — данные остаются его
 	}
+	return manualParams(base, name)
+}
+
+// manualParams — параметры base для профиля name из profiles/, без разовых
+// данных профиля подписки.
+func manualParams(base ConnectParams, name string) ConnectParams {
+	p := base
 	p.Profile = name
 	p.PeerAddr, p.Password, p.Listen, p.TurnHost, p.TurnPort, p.DeviceID = "", "", "", "", "", ""
 	p.PHashes = nil
 	return p
+}
+
+// selectionOnly — в параметрах только выбранный профиль (wdtt select до
+// первого подключения), настроек подключения нет: подключает окно со своими
+// настройками, как при errNoLastParams. Окно всегда передаёт captchaMode и
+// хеши.
+func selectionOnly(p ConnectParams) bool {
+	return p.CaptchaMode == "" && len(p.Hashes) == 0
 }
 
 // SwitchTo останавливает текущую сессию (если есть) и подключается к
@@ -93,7 +151,7 @@ func paramsForProfile(base ConnectParams, name string) ConnectParams {
 // последнему профилю.
 func (o *Orchestrator) SwitchTo(name string) error {
 	base, ok := o.LastParams()
-	if !ok {
+	if !ok || selectionOnly(base) {
 		return errNoLastParams
 	}
 	if name == "" {
@@ -126,7 +184,9 @@ func (o *Orchestrator) SwitchTo(name string) error {
 	if err := o.Start(p); err != nil {
 		return err
 	}
-	runtime.EventsEmit(o.appCtx, "profile_switched", name)
+	if p.PeerAddr == "" && o.appCtx != nil {
+		runtime.EventsEmit(o.appCtx, "profile_switched", name)
+	}
 	return nil
 }
 

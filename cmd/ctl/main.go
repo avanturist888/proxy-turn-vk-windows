@@ -8,6 +8,8 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -32,6 +34,7 @@ const usage = `WDTT — управление туннелем из консол�
   wdtt switch [сервер]  переключиться на другой сервер (без имени — на следующий)
   wdtt reconnect        переподключиться к текущему серверу
   wdtt start [сервер]   подключиться (запустит приложение, если оно закрыто)
+  wdtt select <сервер>  выбрать сервер для следующего подключения, не подключаясь
   wdtt stop             отключить туннель
   wdtt check            проверить связь: туннель, сервер, интернет
   wdtt logs [N]         последние N строк лога сессии (по умолчанию 40)
@@ -63,6 +66,8 @@ func main() {
 		code = cmdConnect(control.CmdReconnect, "")
 	case "start", "connect", "up":
 		code = cmdConnect(control.CmdStart, arg)
+	case "select", "sel":
+		code = cmdSelect(arg)
 	case "stop", "down", "disconnect":
 		code = cmdSimple(control.CmdStop)
 	case "show":
@@ -154,6 +159,9 @@ func cmdServers() int {
 	current := ""
 	if resp, up := call(control.Request{Cmd: control.CmdStatus}, 5*time.Second); up && resp.Status != nil {
 		current = resp.Status.Profile
+	}
+	if current == "" {
+		current = selectedProfile() // отключено или приложение закрыто
 	}
 	profiles := readProfiles()
 	if len(profiles) == 0 {
@@ -249,12 +257,136 @@ func cmdConnect(cmd, profile string) int {
 }
 
 func profileExists(name string) bool {
-	for _, p := range readProfiles() {
-		if strings.EqualFold(p.Name, name) || p.Peer == name || strings.HasPrefix(p.Peer, name+":") {
-			return true
+	_, ok := resolveProfile(readProfiles(), name)
+	return ok
+}
+
+// resolveProfile — как findProfile в приложении: имя без учёта регистра или
+// адрес сервера («203.0.113.10» или «203.0.113.10:3478»).
+func resolveProfile(profiles []control.ProfileInfo, name string) (string, bool) {
+	for _, p := range profiles {
+		if strings.EqualFold(p.Name, name) {
+			return p.Name, true
 		}
 	}
-	return false
+	for _, p := range profiles {
+		if p.Peer == name || strings.HasPrefix(p.Peer, name+":") {
+			return p.Name, true
+		}
+	}
+	return "", false
+}
+
+func lastConnectPath() string { return filepath.Join(control.ConfigDir(), "last_connect.json") }
+
+// selectedProfile — профиль из last_connect.json (последнее подключение или
+// wdtt select).
+func selectedProfile() string {
+	b, err := os.ReadFile(lastConnectPath())
+	if err != nil {
+		return ""
+	}
+	var p struct {
+		Profile string `json:"profile"`
+	}
+	_ = json.Unmarshal(b, &p)
+	return p.Profile
+}
+
+// cmdSelect выбирает сервер для следующего подключения, не подключаясь.
+// Приложение запущено — выбирает оно (и показывает в окне); не запущено
+// (канала нет) — выбор записывается в last_connect.json, по нему подключится
+// следующий запуск. Приложение есть, но не ответило — ошибка, файл не
+// трогаем: его пишет и приложение.
+func cmdSelect(profile string) int {
+	profile = strings.TrimSpace(profile)
+	if profile == "" {
+		fmt.Println("Укажите сервер: wdtt select <сервер>. Список: wdtt servers")
+		return 2
+	}
+	resp, err := control.Call(control.Request{Cmd: control.CmdSelect, Profile: profile}, 10*time.Second)
+	if err == nil {
+		return report(resp)
+	}
+	if !errors.Is(err, control.ErrNotRunning) {
+		fmt.Println("Приложение WDTT не ответило:", err)
+		return 1
+	}
+	name, ok := resolveProfile(readProfiles(), profile)
+	if !ok {
+		fmt.Printf("Нет сервера «%s». Список: wdtt servers\n", profile)
+		return 1
+	}
+	if err := checkProfileFile(name); err != nil {
+		fmt.Println("Профиль не подходит для подключения:", err)
+		return 1
+	}
+	if err := writeSelection(name); err != nil {
+		fmt.Println("Не удалось сохранить выбор:", err)
+		return 1
+	}
+	fmt.Printf("Выбран сервер %s — подключится при следующем запуске (wdtt start)\n", name)
+	return 0
+}
+
+// checkProfileFile — profiles/<name>.json разбирается по схеме ProfileData
+// бэкенда и содержит непустой peer (иначе приложение не сможет подключиться).
+func checkProfileFile(name string) error {
+	b, err := os.ReadFile(filepath.Join(control.ConfigDir(), "profiles", name+".json"))
+	if err != nil {
+		return err
+	}
+	var p struct {
+		Peer        string   `json:"peer"`
+		Password    string   `json:"password"`
+		Hashes      []string `json:"hashes"`
+		Listen      string   `json:"listen,omitempty"`
+		TurnHost    string   `json:"turn,omitempty"`
+		TurnPort    string   `json:"port,omitempty"`
+		DeviceID    string   `json:"device_id,omitempty"`
+		Fingerprint string   `json:"fingerprint,omitempty"`
+		ClientIDs   string   `json:"client_ids,omitempty"`
+		ObfsMode    string   `json:"obfsMode,omitempty"`
+	}
+	if err := json.Unmarshal(b, &p); err != nil {
+		return fmt.Errorf("%s.json: %w", name, err)
+	}
+	if strings.TrimSpace(p.Peer) == "" {
+		return fmt.Errorf("%s.json: нет адреса сервера (peer)", name)
+	}
+	return nil
+}
+
+// subscriptionFields — разовые данные профиля подписки в last_connect.json;
+// при выборе профиля из profiles/ сбрасываются всегда, даже если подписка
+// называлась так же (как SelectProfile в приложении).
+var subscriptionFields = []string{"peer", "password", "listen", "turn", "port", "device_id", "profileHashes"}
+
+// writeSelection меняет профиль в last_connect.json, сохраняя прочие
+// настройки прошлого подключения. Запись атомарная.
+func writeSelection(name string) error {
+	path := lastConnectPath()
+	var m map[string]json.RawMessage
+	if b, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(b, &m) // испорчен — пишем заново
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if m == nil { // нет файла, испорчен или «null»
+		m = map[string]json.RawMessage{}
+	}
+	for _, k := range subscriptionFields {
+		delete(m, k)
+	}
+	m["profile"], _ = json.Marshal(name)
+	b, err := json.MarshalIndent(m, "", " ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(control.ConfigDir(), 0755); err != nil {
+		return err
+	}
+	return control.WriteFileAtomic(path, b)
 }
 
 // waitConnected печатает смену состояний, пока туннель не поднимется.

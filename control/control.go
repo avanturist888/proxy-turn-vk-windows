@@ -6,10 +6,12 @@ package control
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -27,6 +29,7 @@ const (
 	CmdSwitch    = "switch"    // Profile: куда; пусто — на следующий профиль
 	CmdReconnect = "reconnect" // переподключиться к текущему профилю
 	CmdStart     = "start"     // Profile: к какому; пусто — к последнему
+	CmdSelect    = "select"    // Profile: выбрать сервер для следующего подключения, не подключаясь
 	CmdStop      = "stop"
 	CmdShow      = "show" // показать окно
 	CmdQuit      = "quit" // выйти из приложения
@@ -113,11 +116,18 @@ func safeHandle(h Handler, req Request) (resp Response) {
 	return h(req)
 }
 
-// Call отправляет запрос запущенному приложению. Ошибка соединения значит,
-// что приложение не запущено (или зависло и не принимает соединения).
+// ErrNotRunning — канала нет: приложение не запущено.
+var ErrNotRunning = errors.New("приложение WDTT не запущено")
+
+// Call отправляет запрос запущенному приложению. errors.Is(err,
+// ErrNotRunning) — канала нет, приложение не запущено; другая ошибка —
+// приложение есть, но не ответило как надо (зависло, занято, сбой ответа).
 func Call(req Request, timeout time.Duration) (Response, error) {
 	c, err := dial(PipeName(), 2*time.Second)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Response{}, fmt.Errorf("%w: %v", ErrNotRunning, err)
+		}
 		return Response{}, err
 	}
 	defer c.Close()
@@ -135,6 +145,29 @@ func Call(req Request, timeout time.Duration) (Response, error) {
 		return Response{}, fmt.Errorf("неверный ответ: %w", err)
 	}
 	return resp, nil
+}
+
+// WriteFileAtomic пишет файл через собственный временный файл в той же
+// папке и rename: читатель не увидит файл, записанный наполовину, а
+// одновременные записи не делят один временный файл.
+func WriteFileAtomic(path string, data []byte) error {
+	base := filepath.Base(path)
+	f, err := os.CreateTemp(filepath.Dir(path), strings.TrimSuffix(base, filepath.Ext(base))+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+	}
+	return err
 }
 
 // ConfigDir — %APPDATA%\wdtt, общий для приложения и консольной утилиты.

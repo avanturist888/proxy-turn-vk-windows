@@ -376,6 +376,9 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 			}
 			return cw.captiveDNSUpstream()
 		})
+		// Исключённым доменам синтетический IPv4 не выдаётся с первого
+		// запроса, даже если excluder ниже не поднимется (нет шлюза).
+		proxy.SetExcludedDomainMatcher(excludedDomainMatcher(excludeDomains))
 		if err := proxy.Start(); err != nil {
 			log.Printf("[DNS] Не удалось запустить локальный прокси: %v (возможно, порт 53 занят)", err)
 		} else {

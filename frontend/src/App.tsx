@@ -17,8 +17,9 @@ import { tunnelStore } from './lib/stores/tunnelStore';
 import { pipelineStore } from './lib/stores/pipelineStore';
 import type { LogLevel } from './lib/stores/logStore';
 import { EventsOn } from '../wailsjs/runtime/runtime';
-import { settingsStore } from './lib/store';
-import { SetTrayEnabled, SetCloseAction, SetCloseActionPreference } from '../wailsjs/go/backend/App';
+import { serverStore, selectionStore, settingsStore } from './lib/store';
+import { stripVkUrl } from './lib/utils/qwdttParser';
+import { ListProfilesMap, SetTrayEnabled, SetCloseAction, SetCloseActionPreference } from '../wailsjs/go/backend/App';
 
 function useWdttPaste() {
   useEffect(() => {
@@ -82,6 +83,41 @@ function useWailsEvents() {
           window.open(parts[1], '_blank');
         }
         window.dispatchEvent(new CustomEvent('captcha_required', { detail: str }));
+      }),
+      EventsOn('profile_switched', async (name: unknown) => {
+        const targetName = String(name ?? '');
+        if (!targetName) return;
+        try {
+          const profs = await ListProfilesMap();
+          if (profs) {
+            const all = serverStore.getAll();
+            let changed = false;
+            for (const s of all) {
+              if (s.subscriptionId || profs[s.name]) continue;
+              const match = Object.entries(profs).filter(([n, p]) => p.peer === s.host && !all.some(x => x.name === n));
+              if (match.length === 1) { s.name = match[0][0]; changed = true; }
+            }
+            const basePower = all.find(s => !s.subscriptionId)?.power ?? 9;
+            for (const [n, p] of Object.entries(profs)) {
+              if (!p.peer || all.some(s => !s.subscriptionId && s.name === n)) continue;
+              const clean = (p.hashes || []).map(stripVkUrl).filter(Boolean);
+              all.push({
+                id: crypto.randomUUID(), name: n, host: p.peer, password: p.password || '',
+                hashes: [clean[0] ?? '', clean[1] ?? '', clean[2] ?? '', clean[3] ?? ''],
+                useGlobalHashes: clean.length === 0, power: basePower,
+              });
+              changed = true;
+            }
+            if (changed) serverStore.save(all);
+          }
+        } catch {
+          // ignore
+        }
+        const s = serverStore.getAll().find(x => !x.subscriptionId && x.name === targetName);
+        if (s) {
+          selectionStore.set(s.id);
+          window.dispatchEvent(new CustomEvent('wdtt_profile_switched', { detail: s.id }));
+        }
       }),
     ];
     return () => offs.forEach(off => off());

@@ -216,6 +216,23 @@ func (de *domainExcluder) Stop() {
 	log.Printf("[DOMEXCL] Остановлен, удалено %d /32 маршрутов", removed)
 }
 
+// excludedDomainMatcher — проверка «hostname в исключениях» по паттернам
+// настроек, без excluder'а и маршрутов. nil, если исключений нет.
+func excludedDomainMatcher(patterns []string) func(string) bool {
+	if len(patterns) == 0 {
+		return nil
+	}
+	patterns = append([]string(nil), patterns...)
+	return func(hostname string) bool {
+		for _, p := range patterns {
+			if MatchesDomain(p, hostname) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 // IsExcluded проверяет, матчит ли hostname любой из паттернов.
 func (de *domainExcluder) IsExcluded(hostname string) bool {
 	if hostname == "" {

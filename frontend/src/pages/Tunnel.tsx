@@ -28,7 +28,7 @@ import { tunnelStore } from '../lib/stores/tunnelStore';
 import { toastStore } from '../lib/stores/toastStore';
 import { wdttLinkStore } from '../lib/utils/wdttLink';
 import { stripVkUrl } from '../lib/utils/qwdttParser';
-import { ListProfilesMap, TakeConnectRequest, SaveProfile, Connect as WailsConnect, Disconnect as WailsDisconnect, ForceDisconnect, GetVkAuthMode, VkLogin as BackendVkLogin, VkCallJoin, GetExcludeDomains, ListSubscriptions, UpdateSubscription, DeleteSubscription, OpenSubscriptionFolder, GetSubscriptionProfiles } from '../../wailsjs/go/backend/App';
+import { ListProfilesMap, GetLastSelectedProfile, TakeConnectRequest, SaveProfile, Connect as WailsConnect, Disconnect as WailsDisconnect, ForceDisconnect, GetVkAuthMode, VkLogin as BackendVkLogin, VkCallJoin, GetExcludeDomains, ListSubscriptions, UpdateSubscription, DeleteSubscription, OpenSubscriptionFolder, GetSubscriptionProfiles } from '../../wailsjs/go/backend/App';
 import { EventsOn, EventsOff } from '../../wailsjs/runtime/runtime';
 import type { Server, TunnelState, AppSettings, Subscription } from '../lib/types';
 import type { backend } from '../../wailsjs/go/models';
@@ -41,6 +41,12 @@ const TUNNEL_LABEL: Record<TunnelState, string> = {
   connected: 'Подключено',
   disconnecting: 'Отключение…',
 };
+
+// Сверка выбранного сервера с бэкендом при загрузке окна — один раз за
+// сессию приложения: при возврате на вкладку она не должна отменять выбор,
+// сделанный пользователем в окне. Промис ждёт подключение по просьбе при
+// запуске.
+let startupSelection: Promise<void> | null = null;
 
 export default function Tunnel() {
   const navigate = useNavigate();
@@ -97,7 +103,7 @@ export default function Tunnel() {
       // Новый профиль получает мощность уже настроенного сервера.
       const basePower = all.find(s => !s.subscriptionId)?.power ?? 9;
       for (const [name, p] of Object.entries(profs)) {
-        if (!p.peer || all.some(s => s.name === name)) continue;
+        if (!p.peer || all.some(s => !s.subscriptionId && s.name === name)) continue;
         const clean = (p.hashes || []).map(stripVkUrl).filter(Boolean);
         all.push({
           id: crypto.randomUUID(), name, host: p.peer, password: p.password || '',
@@ -111,17 +117,38 @@ export default function Tunnel() {
       // ignore
     }
   }, []);
-  useEffect(() => { syncDiskProfiles(); }, [syncDiskProfiles]);
-
-  // Сервер переключили из консоли — показываем его выбранным.
-  useEffect(() => {
-    const off = EventsOn('profile_switched', async (name: unknown) => {
-      await syncDiskProfiles();
-      const s = serverStore.getAll().find(x => x.name === String(name ?? '') && !x.subscriptionId);
+  // Ручной сервер, выбранный в бэкенде (`wdtt select` или последнее ручное
+  // подключение), показываем выбранным и возвращаем. Для подписки бэкенд
+  // возвращает "", поэтому выбор подписки в localStorage не трогаем; а при
+  // непустом имени всегда выбираем ручной профиль (даже если есть одноимённая
+  // подписка).
+  const applyBackendSelection = useCallback(async (): Promise<Server | null> => {
+    await syncDiskProfiles();
+    try {
+      const name = await GetLastSelectedProfile();
+      if (!name) return null;
+      const s = serverStore.getAll().find(x => !x.subscriptionId && x.name === name);
       if (s) { setSelectedId(s.id); selectionStore.set(s.id); }
-    });
-    return () => off();
+      return s ?? null;
+    } catch {
+      return null;
+    }
   }, [syncDiskProfiles]);
+  useEffect(() => {
+    if (!startupSelection) startupSelection = applyBackendSelection().then(() => undefined);
+  }, [applyBackendSelection]);
+
+  // Сервер переключили из консоли — событие ловит App.tsx на уровне всего
+  // приложения (даже когда открыты Настройки или Логи); здесь обновляем UI.
+  useEffect(() => {
+    const onSwitched = (e: Event) => {
+      const id = (e as CustomEvent<string>).detail;
+      setServers(serverStore.getAll());
+      if (id) setSelectedId(id);
+    };
+    window.addEventListener('wdtt_profile_switched', onSwitched);
+    return () => window.removeEventListener('wdtt_profile_switched', onSwitched);
+  }, []);
 
   const selected = selectedId ? servers.find(s => s.id === selectedId) ?? null : null;
   const manualServers = servers.filter(s => !s.subscriptionId);
@@ -203,10 +230,14 @@ export default function Tunnel() {
     });
   }, [settings.linkMode]);
 
-  const doConnect = async () => {
-    // Сервер — по id из хранилища на момент вызова: его могли переименовать
-    // (syncDiskProfiles) после последней отрисовки.
-    const sel = selectedRef.current;
+  // target — явный сервер (просьба подключиться из консоли); без него —
+  // выбранный в окне.
+  const doConnect = async (target?: Server | null) => {
+    // Сервер — по id из хранилища на момент вызова, после сверки с диском:
+    // профиль могли переименовать вне окна (wdtt, другой экземпляр), и старое
+    // имя дало бы «profile not found».
+    await syncDiskProfiles();
+    const sel = target ?? selectedRef.current;
     const cur = sel ? (serverStore.getAll().find(s => s.id === sel.id) ?? sel) : null;
     if (!cur) return;
     const s = settingsStore.get();
@@ -338,20 +369,41 @@ export default function Tunnel() {
   const doConnectRef = useRef(doConnect);
   doConnectRef.current = doConnect;
   useEffect(() => {
-    const off = EventsOn('tray_request_connect', () => {
-      if (tunnelStateRef.current === 'idle' && selectedRef.current) doConnectRef.current();
+    const resolveFallbackServer = (): Server | null => {
+      const all = serverStore.getAll();
+      const id = selectionStore.get();
+      return (id ? all.find(s => s.id === id) : undefined) ?? all[0] ?? null;
+    };
+    // name — сервер, названный в `wdtt start <сервер>`; пусто — выбранный.
+    const offTray = EventsOn('tray_request_connect', async (name?: unknown) => {
+      if (tunnelStateRef.current !== 'idle') return;
+      await startupSelection;
+      let target: Server | null = null;
+      if (name) {
+        await syncDiskProfiles();
+        const targetName = String(name);
+        target = serverStore.getAll().find(x => !x.subscriptionId && x.name === targetName) ?? null;
+        if (!target) return;
+        setSelectedId(target.id); selectionStore.set(target.id);
+      } else {
+        target = selectedRef.current ?? resolveFallbackServer();
+      }
+      if (tunnelStateRef.current === 'idle' && target) doConnectRef.current(target);
     });
-    (async () => {
+    const claimStartupConnect = async () => {
       try {
+        await startupSelection;
         if (!(await TakeConnectRequest())) return;
-        await syncDiskProfiles(); // сначала имена профилей с диска
-        if (tunnelStateRef.current === 'idle' && selectedRef.current) doConnectRef.current();
+        const target = (await applyBackendSelection()) ?? resolveFallbackServer();
+        if (tunnelStateRef.current === 'idle' && target) doConnectRef.current(target);
       } catch {
         // ignore
       }
-    })();
-    return () => off();
-  }, [syncDiskProfiles]);
+    };
+    const offStartup = EventsOn('startup_request_connect', claimStartupConnect);
+    claimStartupConnect();
+    return () => { offTray(); offStartup(); };
+  }, [syncDiskProfiles, applyBackendSelection]);
 
   const handleAdd = (data: Omit<Server, 'id'>) => {
     const s = serverStore.add(data);
