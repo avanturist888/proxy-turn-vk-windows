@@ -256,6 +256,23 @@ func (p *dnsProxy) handleQuery(query []byte, clientAddr net.Addr) {
 
 	upstream := p.selectUpstream()
 
+	// Туннель WDTT — только IPv4: настоящие AAAA-записи либо ломают
+	// резолверы без IPv6-маршрута (например, MSYS2/Git Bash curl рядом с
+	// fake-IP 198.18.0.0/15), либо ведут к утечке IPv6 мимо туннеля.
+	// В обычном режиме для неисключённых доменов отвечаем пустым NOERROR
+	// (NODATA); в captive-режиме и для исключённых доменов не мешаем.
+	if !upstream.captive && isStandardINQuery(query, dnsTypeAAAA) {
+		if domain := extractDNSQueryDomain(query); domain != "" && (matcher == nil || !matcher(domain)) {
+			if resp := buildDNSResponseWithA(query, nil); resp != nil {
+				p.responses.Add(1)
+				if listener != nil {
+					listener.WriteTo(resp, clientAddr)
+				}
+				return
+			}
+		}
+	}
+
 	fakeDomain := fakeACandidate(query, qtype, upstream.captive, matcher)
 
 	type result struct {
@@ -544,6 +561,20 @@ func dnsQTypeOffset(query []byte) (int, bool) {
 	return off, true
 }
 
+// isStandardINQuery проверяет, что query — стандартный DNS-запрос (QR=0,
+// Opcode=0, ровно один вопрос класса IN с типом wantType).
+func isStandardINQuery(query []byte, wantType uint16) bool {
+	if len(query) < 17 || query[2]&0xF8 != 0 || binary.BigEndian.Uint16(query[4:6]) != 1 {
+		return false
+	}
+	off, ok := dnsQTypeOffset(query)
+	if !ok || off+4 > len(query) {
+		return false
+	}
+	return binary.BigEndian.Uint16(query[off:off+2]) == wantType &&
+		binary.BigEndian.Uint16(query[off+2:off+4]) == 1
+}
+
 // buildDNSResponseWithA собирает минимальный DNS-ответ с A-записями
 // на основе исходного запроса. Используется для исключённых доменов,
 // резолвленных через оригинальный DNS — чтобы клиент получил ответ сразу,
@@ -572,8 +603,8 @@ func buildDNSResponseWithATTL(query []byte, ips []net.IP, ttl uint32) []byte {
 	// ID — копия из запроса
 	resp[0] = query[0]
 	resp[1] = query[1]
-	// Flags: QR=1, RD=1, RA=1, RCODE=0 → 0x8180
-	resp[2] = 0x81
+	// Flags: QR=1, RD из запроса, RA=1, RCODE=0
+	resp[2] = 0x80 | (query[2] & 0x01)
 	resp[3] = 0x80
 	// QDCOUNT = 1
 	resp[4] = 0x00

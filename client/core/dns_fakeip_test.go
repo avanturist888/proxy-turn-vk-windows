@@ -244,6 +244,42 @@ func TestIPv4DomainNotTouched(t *testing.T) {
 	}
 }
 
+func TestTunnelSuppressesAAAA(t *testing.T) {
+	u := startFakeUpstream(t, ipv6OnlyTable())
+	p := newTestProxy(u)
+
+	for _, name := range []string{"ipv6only.example.test", "dual.example.test"} {
+		resp := proxyAnswer(t, p, name, dnsTypeAAAA)
+		qt, types := answerTypes(t, resp)
+		if qt != dnsTypeAAAA || len(types) != 0 {
+			t.Fatalf("%s: qtype=%d answers=%v, нужен пустой NOERROR на AAAA", name, qt, types)
+		}
+	}
+	if n := u.aaaa.Load(); n != 0 {
+		t.Fatalf("клиентский AAAA не должен уходить к upstream через IPv4-only туннель (было %d)", n)
+	}
+
+	// Бит RD сохраняется; нестандартный QCLASS (CH=3) и QDCOUNT!=1 не подменяются.
+	qRD0 := dnsQuery("ipv6only.example.test", dnsTypeAAAA)
+	qRD0[2] = 0x00
+	if !isStandardINQuery(qRD0, dnsTypeAAAA) {
+		t.Fatal("RD=0 IN AAAA должен считаться стандартным запросом")
+	}
+	if resp := buildDNSResponseWithA(qRD0, nil); resp == nil || resp[2]&0x01 != 0 {
+		t.Fatalf("RD=0 не сохранился в ответе: % x", resp)
+	}
+	qCH := dnsQuery("ipv6only.example.test", dnsTypeAAAA)
+	qCH[len(qCH)-1] = 3 // QCLASS=CH
+	if isStandardINQuery(qCH, dnsTypeAAAA) {
+		t.Fatal("QCLASS=CH не должен подавляться")
+	}
+	qTwo := dnsQuery("ipv6only.example.test", dnsTypeAAAA)
+	qTwo[5] = 2 // QDCOUNT=2
+	if isStandardINQuery(qTwo, dnsTypeAAAA) {
+		t.Fatal("QDCOUNT=2 не должен подавляться")
+	}
+}
+
 func TestNoFakeIPWithoutRealAAAA(t *testing.T) {
 	u := startFakeUpstream(t, ipv6OnlyTable())
 	p := newTestProxy(u)
@@ -270,7 +306,15 @@ func TestExcludedDomainNoFakeIP(t *testing.T) {
 		t.Fatalf("исключённый домен получил адрес %v", ip)
 	}
 	if n := u.aaaa.Load(); n != 0 {
-		t.Fatalf("AAAA спрошен %d раз для исключённого домена", n)
+		t.Fatalf("AAAA спрошен %d раз для исключённого домена при A-запросе", n)
+	}
+	// Исключённый IPv6-only домен без A-адресов сохраняет реальный AAAA.
+	respAAAA := proxyAnswer(t, p, "ipv6only.example.test", dnsTypeAAAA)
+	if !hasRecordOfType(respAAAA, dnsTypeAAAA) {
+		t.Fatalf("исключённый IPv6-only домен потерял AAAA: % x", respAAAA)
+	}
+	if n := u.aaaa.Load(); n != 1 {
+		t.Fatalf("AAAA для исключённого домена должен уйти к upstream (было %d)", n)
 	}
 }
 
