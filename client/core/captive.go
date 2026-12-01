@@ -1110,7 +1110,7 @@ func (cw *captiveWatcher) applyDNSOverride(gw, iface string, generation uint64, 
 		active := dnsOverrideActiveByIf[iface]
 		dnsProxyMu.Unlock()
 		if captured && active {
-			if err := restoreInterfaceDNS(iface, orig); err != nil {
+			if err := restoreInterfaceDNSFn(iface, orig); err != nil {
 				log.Printf("[DNS] Не удалось откатить запоздалую подмену на %s: %v", iface, err)
 			}
 			dnsProxyMu.Lock()

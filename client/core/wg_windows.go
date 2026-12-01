@@ -317,8 +317,12 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 		dnsConfigMu.Lock()
 		dnsProxyMu.Lock()
 		for iface, orig := range originalDNSByIf {
-			if err := restoreInterfaceDNS(iface, orig); err != nil {
+			if err := restoreInterfaceDNSChecked(iface, orig); err != nil {
+				// Резервная копия остаётся: откат повторится при следующем
+				// запуске приложения или через «wdtt restore-dns».
 				log.Printf("[DNS] Не удалось восстановить DNS на %s: %v", iface, err)
+			} else {
+				dropDNSBackup(iface)
 			}
 			delete(originalDNSByIf, iface)
 			delete(dnsOverrideActiveByIf, iface)
@@ -647,6 +651,9 @@ func recaptureInterfaceDNSMode(iface, gateway string, force bool) {
 	}
 	dnsConfigMu.Lock()
 	defer dnsConfigMu.Unlock()
+	if dnsShuttingDown {
+		return
+	}
 	if !force && dnsOverrideActive(iface) {
 		log.Printf("[DNS] Recapture %s пропущен: captive override активен", iface)
 		return
@@ -659,13 +666,15 @@ func recaptureInterfaceDNSMode(iface, gateway string, force bool) {
 
 	cfg := previous
 	if hadPrevious && previous.source == "static" {
-		if err := restoreInterfaceDNS(iface, previous); err != nil {
+		if err := restoreInterfaceDNSChecked(iface, previous); err != nil {
 			log.Printf("[DNS] Не удалось вернуть статический DNS на %s: %v", iface, err)
+		} else {
+			dropDNSBackup(iface)
 		}
 	} else if hadPrevious && previous.source == "dhcp" {
-		dhcpErr := runNetsh("interface", "ipv4", "set", "dnsservers", fmt.Sprintf("name=%s", iface), "source=dhcp", "validate=no")
-		time.Sleep(time.Second) // стек применяет lease не мгновенно
-		if current, err := getInterfaceDNSConfig(iface); err == nil {
+		dhcpErr := restoreInterfaceDNSFn(iface, interfaceDNSConfig{source: "dhcp"})
+		time.Sleep(dhcpSettleDelay) // стек применяет lease не мгновенно
+		if current, err := getInterfaceDNSConfigFn(iface); err == nil {
 			if loopbackOnlyDNS(current) {
 				log.Printf("[DNS] DHCP reset %s не дал сетевой DNS; loopback override не сохраняем как оригинал", iface)
 			} else {
@@ -681,7 +690,7 @@ func recaptureInterfaceDNSMode(iface, gateway string, force bool) {
 			log.Printf("[DNS] Не удалось вернуть DHCP DNS на %s: %v", iface, dhcpErr)
 		}
 	} else {
-		current, err := getInterfaceDNSConfig(iface)
+		current, err := getInterfaceDNSConfigFn(iface)
 		if err != nil {
 			log.Printf("[DNS] Не удалось снять конфигурацию DNS %s: %v", iface, err)
 			return
@@ -690,12 +699,12 @@ func recaptureInterfaceDNSMode(iface, gateway string, force bool) {
 			// A previous process may have exited after the override but before
 			// saving its capture. Restore DHCP and never roll back to that loopback.
 			log.Printf("[DNS] На %s найден устаревший loopback override — перечитываю DHCP", iface)
-			if err := runNetsh("interface", "ipv4", "set", "dnsservers", fmt.Sprintf("name=%s", iface), "source=dhcp", "validate=no"); err != nil {
+			if err := restoreInterfaceDNSFn(iface, interfaceDNSConfig{source: "dhcp"}); err != nil {
 				log.Printf("[DNS] Не удалось сбросить устаревший override на %s: %v", iface, err)
 				return
 			}
-			time.Sleep(time.Second)
-			current, err = getInterfaceDNSConfig(iface)
+			time.Sleep(dhcpSettleDelay)
+			current, err = getInterfaceDNSConfigFn(iface)
 			if err != nil {
 				log.Printf("[DNS] Не удалось перечитать DHCP DNS %s: %v", iface, err)
 				return
@@ -713,8 +722,13 @@ func recaptureInterfaceDNSMode(iface, gateway string, force bool) {
 		log.Printf("[DNS] Отклонён loopback-only capture на %s", iface)
 		return
 	}
+	cfg = pendingBackupOriginal(iface, cfg)
 	if cfg.source == "dhcp" && len(cfg.servers) == 0 && gateway != "" {
-		if err := setInterfaceDNS(iface, []string{gateway}); err == nil {
+		// Временный resolver-шлюз netsh тоже пишет в постоянную конфигурацию:
+		// оригинал — на диск до правки, без резервной копии правку не делаем.
+		if err := saveDNSBackupEntry(iface, cfg, []string{gateway}); err != nil {
+			log.Printf("[DNS] Не удалось сохранить резервную копию DNS %s — временный resolver %s не задан: %v", iface, gateway, err)
+		} else if err := setInterfaceDNSFn(iface, []string{gateway}); err == nil {
 			log.Printf("[DNS] Сеть не выдала DNS по DHCP — шлюз %s временно работает resolver'ом", gateway)
 		} else {
 			log.Printf("[DNS] Не удалось задать временный resolver %s на %s: %v", gateway, iface, err)

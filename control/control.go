@@ -33,6 +33,9 @@ const (
 	CmdStop      = "stop"
 	CmdShow      = "show" // показать окно
 	CmdQuit      = "quit" // выйти из приложения
+	// CmdRestoreDNS — вернуть DNS адаптеров, оставленный аварийно завершённым
+	// процессом; приложение выполняет только при отключённом туннеле.
+	CmdRestoreDNS = "restore-dns"
 )
 
 type Request struct {

@@ -2,16 +2,19 @@ package backend
 
 import (
 	"context"
+	"log"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	stdruntime "runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
+	"wdtt-desktop/control"
 	"wg-turn-client/core"
 )
 
@@ -34,6 +37,26 @@ type App struct {
 	allowExit   atomic.Bool  // одноразовый флаг для runtime.Quit без remember
 
 	uiConnectRequested atomic.Bool // подключиться из окна при его загрузке (см. TakeConnectRequest)
+
+	stopSessionEnd func() // снимает слушатель завершения сеанса Windows
+	dnsLockMu      sync.Mutex
+	unlockDNS      func() // освобождает мьютекс DNS (держим всё время работы)
+}
+
+var lockDNSFn = control.LockDNS
+
+func (a *App) ensureDNSLock(wait time.Duration) error {
+	a.dnsLockMu.Lock()
+	defer a.dnsLockMu.Unlock()
+	if a.unlockDNS != nil {
+		return nil
+	}
+	unlock, err := lockDNSFn(wait)
+	if err != nil {
+		return err
+	}
+	a.unlockDNS = unlock
+	return nil
 }
 
 func NewApp(trayIcon []byte) *App {
@@ -49,6 +72,24 @@ func NewApp(trayIcon []byte) *App {
 // и регистрируем трей (если включён).
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
+	// Мьютекс DNS держим всё время работы: «wdtt restore-dns» видит, что
+	// приложение запущено, и не трогает адаптеры в обход него. Если консоль
+	// как раз возвращает DNS — дожидаемся её. Без владения мьютексом
+	// операции с DNS (в т.ч. восстановление и подключение) не выполняются.
+	if lockErr := a.ensureDNSLock(30 * time.Second); lockErr == nil {
+		if _, err := core.RestoreStaleDNSBackup(); err != nil {
+			log.Printf("[DNS] Не удалось вернуть DNS из резервной копии: %v", err)
+		}
+	} else {
+		log.Printf("[DNS] Мьютекс DNS не получен: %v", lockErr)
+	}
+	// При выключении/перезагрузке ОС обычное отключение не успевает вернуть
+	// DNS. Restart Manager (ENDSESSION_CLOSEAPP) просит само приложение
+	// закрыться — выходим без вопроса о закрытии и без ухода в трей.
+	a.stopSessionEnd = startSessionEndListener(core.RestoreDNSOnShutdown, func() {
+		a.allowExit.Store(true)
+		runtime.Quit(a.ctx)
+	})
 	a.restoreSettings()
 	a.orch = NewOrchestrator(ctx, a.onTrayUpdate)
 	a.startTrayIfNeeded()
@@ -206,7 +247,12 @@ func (a *App) SetAutoStartSetting(enabled bool) error {
 // ─── Методы, вызываемые из JS (Wails binding) ───
 
 // Connect — запустить сессию.
-func (a *App) Connect(p ConnectParams) error { return a.orch.Start(p) }
+func (a *App) Connect(p ConnectParams) error {
+	if err := a.ensureDNSLock(5 * time.Second); err != nil {
+		return err
+	}
+	return a.orch.Start(p)
+}
 
 // Disconnect — остановить сессию.
 func (a *App) Disconnect() { a.orch.Stop() }
@@ -285,6 +331,18 @@ func (a *App) Shutdown(ctx context.Context) {
 	core.StopCaptiveWatcher()
 	if a.orch != nil {
 		a.orch.Stop()
+	}
+	// Слушатель живёт до конца отключения: завершение сеанса ОС может
+	// прийти, пока туннель ещё снимается.
+	if a.stopSessionEnd != nil {
+		a.stopSessionEnd()
+	}
+	a.dnsLockMu.Lock()
+	unlock := a.unlockDNS
+	a.unlockDNS = nil
+	a.dnsLockMu.Unlock()
+	if unlock != nil {
+		unlock()
 	}
 }
 

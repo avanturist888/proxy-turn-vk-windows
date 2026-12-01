@@ -24,6 +24,7 @@ import (
 
 	"golang.org/x/sys/windows"
 	"wdtt-desktop/control"
+	"wg-turn-client/core"
 )
 
 const usage = `WDTT — управление туннелем из консоли
@@ -40,6 +41,8 @@ const usage = `WDTT — управление туннелем из консол�
   wdtt logs [N]         последние N строк лога сессии (по умолчанию 40)
   wdtt show             показать окно
   wdtt restart          перезапустить приложение (если зависло) и подключиться
+  wdtt restore-dns      вернуть DNS адаптеров, если приложение завершилось аварийно
+                        и оставило 127.0.0.1 (нужны права администратора)
 
 Сервер можно назвать именем профиля или адресом (203.0.113.10).
 
@@ -78,6 +81,8 @@ func main() {
 		code = cmdLogs(arg)
 	case "restart":
 		code = cmdRestart(arg)
+	case "restore-dns":
+		code = cmdRestoreDNS()
 	case "help", "-h", "--help", "/?":
 		fmt.Print(usage)
 	default:
@@ -529,6 +534,64 @@ func cmdRestart(profile string) int {
 		return 1
 	}
 	return waitConnected(90 * time.Second)
+}
+
+// Подменяются в тестах, чтобы не трогать живые адаптеры и мьютекс приложения.
+var (
+	restoreStaleDNS = core.RestoreStaleDNSBackupWithFallback
+	lockDNS         = control.LockDNS
+)
+
+// cmdRestoreDNS возвращает DNS адаптеров, оставленный аварийно завершившимся
+// процессом. Право менять DNS делится с приложением через системный мьютекс:
+// если приложение запущено (мьютекс занят), DNS возвращает оно само по
+// запросу через канал управления и только при отключённом туннеле. Иначе
+// консоль держит мьютекс, пока восстанавливает DNS сама.
+func cmdRestoreDNS() int {
+	unlock, err := lockDNS(0)
+	switch {
+	case err == nil:
+		defer unlock()
+	case errors.Is(err, control.ErrDNSLockBusy):
+		return restoreDNSViaApp()
+	default:
+		fmt.Println("Не удалось проверить, запущено ли приложение WDTT — DNS не трогаю:", err)
+		return 1
+	}
+	restored, err := restoreStaleDNS()
+	printRestoredDNS(restored)
+	if err != nil {
+		fmt.Println("Не удалось вернуть DNS:", err)
+		if !windows.GetCurrentProcessToken().IsElevated() {
+			fmt.Println("Нужны права администратора: запустите консоль от имени администратора.")
+		}
+		return 1
+	}
+	if len(restored) == 0 {
+		fmt.Println("Подменённого DNS не найдено.")
+	}
+	return 0
+}
+
+func restoreDNSViaApp() int {
+	resp, err := control.Call(control.Request{Cmd: control.CmdRestoreDNS}, 60*time.Second)
+	if err != nil {
+		fmt.Println("Приложение WDTT запущено, но канал управления недоступен — DNS не трогаю:", err)
+		fmt.Println("Перезапустите приложение (wdtt restart) или закройте его и повторите.")
+		return 1
+	}
+	if !resp.OK {
+		fmt.Println("Приложение WDTT отказало:", resp.Error)
+		return 1
+	}
+	fmt.Println("Приложение WDTT:", resp.Message)
+	return 0
+}
+
+func printRestoredDNS(restored []string) {
+	for _, iface := range restored {
+		fmt.Printf("DNS адаптера %s возвращён.\n", iface)
+	}
 }
 
 func appAnswers() bool {

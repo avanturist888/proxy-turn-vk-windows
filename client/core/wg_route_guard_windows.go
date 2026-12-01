@@ -342,19 +342,22 @@ func overrideInterfaceDNS(iface string) bool {
 	}
 	dnsConfigMu.Lock()
 	defer dnsConfigMu.Unlock()
+	if dnsShuttingDown {
+		return false // сеанс ОС завершается: DNS уже возвращён
+	}
 	dnsProxyMu.Lock()
 	_, captured := originalDNSByIf[iface]
 	dnsProxyMu.Unlock()
 	if !captured {
-		cfg, err := getInterfaceDNSConfig(iface)
+		cfg, err := getInterfaceDNSConfigFn(iface)
 		if err != nil {
 			log.Printf("[DNS] Не удалось снять оригинальный DNS %s: %v", iface, err)
 			return false
 		}
+		cfg = pendingBackupOriginal(iface, cfg)
 		// Loopback-only — след собственного устаревшего override (снимали
 		// процесс принудительно), пустой static восстановить нечем: как
-		// «оригинал» такой capture не годится. Подмену применяем, но откат
-		// возьмёт DHCP при следующем recapture.
+		// «оригинал» такой capture не годится.
 		badCapture := loopbackOnlyDNS(cfg) || (cfg.source == "static" && len(cfg.servers) == 0)
 		dnsProxyMu.Lock()
 		if _, done := originalDNSByIf[iface]; !done && !badCapture {
@@ -363,15 +366,27 @@ func overrideInterfaceDNS(iface string) bool {
 		dnsProxyMu.Unlock()
 	}
 	dnsProxyMu.Lock()
-	orig := originalDNSByIf[iface]
+	orig, haveOrig := originalDNSByIf[iface]
 	dnsProxyMu.Unlock()
-	if err := setInterfaceDNS(iface, []string{"127.0.0.1"}); err != nil {
+	// Оригинал — на диск до подмены: netsh пишет 127.0.0.1 в постоянную
+	// конфигурацию адаптера, и процесс может умереть раньше отката. Без
+	// резервной копии постоянную подмену не делаем.
+	if !haveOrig {
+		log.Printf("[DNS] Исходный DNS %s не определён — постоянная подмена на 127.0.0.1 отменена", iface)
+		return false
+	}
+	if err := saveDNSBackupEntry(iface, orig, []string{"127.0.0.1"}); err != nil {
+		log.Printf("[DNS] Не удалось сохранить резервную копию DNS %s — подмена отменена: %v", iface, err)
+		return false
+	}
+	if err := setInterfaceDNSFn(iface, []string{"127.0.0.1"}); err != nil {
 		dnsProxyMu.Lock()
 		dnsOverrideActiveByIf[iface] = false
 		dnsProxyMu.Unlock()
 		log.Printf("[DNS] Не удалось подменить системный DNS на %s: %v", iface, err)
 		return false
 	}
+	confirmDNSBackupApplied(iface, []string{"127.0.0.1"})
 	dnsProxyMu.Lock()
 	dnsOverrideActiveByIf[iface] = true
 	dnsProxyMu.Unlock()

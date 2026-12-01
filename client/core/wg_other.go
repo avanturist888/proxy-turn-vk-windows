@@ -43,3 +43,11 @@ func flushSystemDNSCacheOS() {}
 
 // launchCaptivePortalOS — заглушка на не-Windows: системный браузер открывается только там.
 func launchCaptivePortalOS(entryURL string) error { return nil }
+
+// RestoreDNSOnShutdown / RestoreStaleDNSBackup* — системный DNS подменяется
+// только в Windows; на других платформах откатывать нечего.
+func RestoreDNSOnShutdown() {}
+
+func RestoreStaleDNSBackup() ([]string, error) { return nil, nil }
+
+func RestoreStaleDNSBackupWithFallback() ([]string, error) { return nil, nil }

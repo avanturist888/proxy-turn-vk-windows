@@ -183,6 +183,7 @@ func TestSelectWriteFailureKeepsMemory(t *testing.T) {
 // `wdtt start beta`, когда приложение было закрыто и параметров ещё нет:
 // окно должно подключить beta, а не прежний выбор.
 func TestPendingConnectSelectsTarget(t *testing.T) {
+	stubDNSLock(t, nil)
 	a := selectTestApp(t)
 	if err := a.orch.SelectProfile("alpha"); err != nil {
 		t.Fatal(err)

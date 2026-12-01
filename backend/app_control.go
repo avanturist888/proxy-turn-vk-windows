@@ -9,6 +9,7 @@ import (
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"wdtt-desktop/control"
+	"wg-turn-client/core"
 )
 
 // startControl открывает канал управления для консольной утилиты (wdtt.exe
@@ -54,6 +55,10 @@ func (a *App) connectIfRequested() {
 	_ = os.Remove(path)
 	name := strings.TrimSpace(string(b))
 	go func() {
+		if err := a.ensureDNSLock(5 * time.Second); err != nil {
+			log.Printf("[CTL] Подключение при запуске отменено: %v", err)
+			return
+		}
 		if err := a.orch.SwitchTo(name); err == errNoLastParams {
 			// Параметров ещё нет — пусть подключит окно, как кнопкой. Окно
 			// в этот момент может быть ещё не загружено, поэтому ставим флаг
@@ -157,6 +162,9 @@ func (a *App) handleControl(req control.Request) control.Response {
 		return ok("")
 
 	case control.CmdSwitch, control.CmdStart, control.CmdReconnect:
+		if err := a.ensureDNSLock(5 * time.Second); err != nil {
+			return fail(err.Error())
+		}
 		cur := a.orch.Status().Profile
 		if cur == "" {
 			if p, has := a.orch.LastParams(); has {
@@ -215,6 +223,21 @@ func (a *App) handleControl(req control.Request) control.Response {
 		runtime.WindowUnminimise(a.ctx)
 		return ok("")
 
+	case control.CmdRestoreDNS:
+		// Под мьютексом DNS этого процесса и только без сессии: при активном
+		// туннеле подмена штатная, приложение вернёт DNS при отключении.
+		if err := a.ensureDNSLock(0); err != nil {
+			return fail(err.Error())
+		}
+		if a.orch.IsRunning() {
+			return fail("туннель активен — DNS вернётся при отключении; сначала: wdtt stop")
+		}
+		restored, err := restoreStaleDNS()
+		if err != nil {
+			return fail("не удалось вернуть DNS: " + err.Error())
+		}
+		return ok(restoreDNSMessage(restored))
+
 	case control.CmdQuit:
 		go func() {
 			time.Sleep(200 * time.Millisecond) // ответ успевает уйти
@@ -227,6 +250,16 @@ func (a *App) handleControl(req control.Request) control.Response {
 		return ok("приложение закрывается")
 	}
 	return fail("неизвестная команда «" + req.Cmd + "»")
+}
+
+// restoreStaleDNS — подменяется в тестах, чтобы не трогать живые адаптеры.
+var restoreStaleDNS = core.RestoreStaleDNSBackupWithFallback
+
+func restoreDNSMessage(restored []string) string {
+	if len(restored) == 0 {
+		return "подменённого DNS не найдено"
+	}
+	return "DNS возвращён: " + strings.Join(restored, ", ")
 }
 
 func displayName(profiles []control.ProfileInfo, name string) string {

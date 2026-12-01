@@ -45,7 +45,8 @@ func loadVKCredentials() []VKCredentials {
 			return creds
 		}
 	}
-	log.Printf("[VK Auth] WARNING: using embedded VK credentials.")
+	// Без записи в лог: функция работает при инициализации пакета, до
+	// настройки лога приложения, а в консольной утилите строка мешала бы выводу.
 	return []VKCredentials{
 		{ClientID: "6287487", ClientSecret: "MuAxFaKDYDOICzGnEOhp"},
 		{ClientID: "8202606", ClientSecret: "lMRsTiMCyPnp5vfoldmn"},
