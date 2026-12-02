@@ -330,6 +330,7 @@ type pipelineController struct {
 	hint string
 
 	done         bool // wg_up получен — этапы больше не отслеживаем
+	vkAuthWait   bool // ждём входа пользователя в аккаунт VK — этап VK без таймаута
 	dtlsOK       bool // хотя бы один воркер прошёл DTLS
 	dtlsFailures int  // провалов DTLS до первого успеха
 }
@@ -514,11 +515,48 @@ func (pc *pipelineController) hide() {
 	pc.mu.Unlock()
 }
 
+// waitVKAuth — ядро ждёт, пока пользователь войдёт в аккаунт VK (логин, 2FA):
+// схема стоит на этапе VK без таймаута до vk_creds_ok или vk_fatal. Иначе
+// 30-секундный таймер этапа оборвал бы сессию посреди ввода пароля.
+func (pc *pipelineController) waitVKAuth(appCtx context.Context) {
+	pc.mu.Lock()
+	if pc.state.Failed != nil || pc.done || pc.isCompletedLocked(stepVK) {
+		pc.mu.Unlock()
+		return
+	}
+	if !pc.isCompletedLocked(stepDNS) {
+		pc.state.Completed = append(pc.state.Completed, string(stepDNS))
+	}
+	pc.state.Current = stepVK
+	pc.state.TimedOut = false
+	pc.hint = ""
+	pc.vkAuthWait = true
+	pc.stopTimerLocked()
+	pc.mu.Unlock()
+	pc.emitState(appCtx)
+}
+
+// endVKAuthWait — получение кредов аккаунта VK закончилось (все ожидания).
+// Если креды так и не пришли (ошибка, повтор), этап VK снова под обычным
+// таймером; при успехе vk_creds_ok следом переведёт схему дальше.
+func (pc *pipelineController) endVKAuthWait(appCtx context.Context) {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if !pc.vkAuthWait {
+		return
+	}
+	pc.vkAuthWait = false
+	if pc.state.Failed == nil && !pc.done && pc.state.Current == stepVK && !pc.isCompletedLocked(stepVK) {
+		pc.armTimeoutLocked(appCtx, stepVK)
+	}
+}
+
 // armTimeoutLocked взводит таймер этапа. Вызывается с захваченным pc.mu.
 func (pc *pipelineController) armTimeoutLocked(appCtx context.Context, step connectionStep) {
 	pc.stopTimerLocked()
-	// Workers и captcha могут ждать пользователя; WG — зависит от системы.
-	if step == stepWorkers || step == stepCaptcha || step == stepWG {
+	// Workers, captcha и вход в аккаунт VK могут ждать пользователя;
+	// WG — зависит от системы.
+	if step == stepWorkers || step == stepCaptcha || step == stepWG || (step == stepVK && pc.vkAuthWait) {
 		return
 	}
 	timeout := 12 * time.Second
@@ -577,6 +615,13 @@ type Orchestrator struct {
 	// консоли; по ним консольная утилита переключает сервер, не дожидаясь UI.
 	lastParams    ConnectParams
 	hasLastParams bool
+
+	// vkAuthInFlight — сколько получений кредов аккаунта VK идёт сейчас
+	// (ожидание окна VK, вход пользователя). Пока оно > 0, ни таймер этапа
+	// VK, ни watchdog не обрывают сессию. vkAuthMu упорядочивает переходы
+	// счётчика вместе с переключением схемы.
+	vkAuthMu       sync.Mutex
+	vkAuthInFlight atomic.Int32
 }
 
 // Параметры backoff автопереподключения.
@@ -721,6 +766,12 @@ func (o *Orchestrator) launch(p ConnectParams, isReconnect bool) (*coreSession, 
 		deviceID = localDeviceID()
 	}
 
+	// Пустой режим (старый last_connect.json, внешний вызов) — текущая
+	// настройка, а не сброс ядра в «anonymous».
+	if p.VkAuthMode == "" {
+		p.VkAuthMode = core.GetVkAuthMode()
+	}
+
 	cfg := core.Config{
 		PeerAddr:    prof.PeerAddr,
 		Password:    prof.Password,
@@ -745,8 +796,9 @@ func (o *Orchestrator) launch(p ConnectParams, isReconnect bool) (*coreSession, 
 		ObfsMode:       p.ObfsMode,
 	}
 
-	// Регистрируем WebView2-решатель капчи для Windows
+	// Регистрируем WebView2-решатель капчи и получатель кредов аккаунта VK
 	core.WebViewCaptchaHandler = SolveCaptchaWebView
+	core.SetVkAccountCredsHandler(o.fetchVkAccountCreds)
 
 	c := core.New(cfg)
 	events, err := c.Start(o.appCtx)
@@ -756,11 +808,9 @@ func (o *Orchestrator) launch(p ConnectParams, isReconnect bool) (*coreSession, 
 
 	sess := &coreSession{c: c, doneCh: events, done: make(chan struct{}), params: p, isReconnect: isReconnect, peer: prof.PeerAddr, lw: lw}
 	ok = true
-	o.mu.Lock()
 	// Остановка по ошибке схемы — не «по кнопке»: для reconnect-сессий
 	// она приведёт к следующей попытке с backoff.
-	o.pipeline = newPipelineController(func() { o.stopSession(sess, false) })
-	o.mu.Unlock()
+	o.installPipeline(newPipelineController(func() { o.stopSession(sess, false) }))
 	go o.forwardEvents(sess)
 	// Polling-цикл статистики для tray-иконки.
 	if o.onTray != nil {
@@ -779,23 +829,15 @@ func (o *Orchestrator) launch(p ConnectParams, isReconnect bool) (*coreSession, 
 func (o *Orchestrator) watchdogLoop(sess *coreSession) {
 	t := time.NewTicker(watchdogInterval)
 	defer t.Stop()
-	var downSince time.Time
+	var wd tunnelWatchdog
 	for {
 		select {
 		case <-sess.done:
 			return
 		case <-t.C:
 		}
-		if !sess.wasUp.Load() || sess.c.Stats().ActiveConnections > 0 {
-			downSince = time.Time{}
-			continue
-		}
-		if downSince.IsZero() {
-			downSince = time.Now()
-			continue
-		}
-		down := time.Since(downSince)
-		if down < tunnelDownRestartAfter {
+		restart, down := wd.check(time.Now(), sess.wasUp.Load(), sess.c.Stats().ActiveConnections, o.vkAuthInFlight.Load() > 0)
+		if !restart {
 			continue
 		}
 		// log.Printf попадает и в файл сессии, и в UI (через wailsLogWriter).
@@ -803,6 +845,28 @@ func (o *Orchestrator) watchdogLoop(sess *coreSession) {
 		o.stopSession(sess, false)
 		return
 	}
+}
+
+// tunnelWatchdog считает, сколько поднятый туннель живёт без воркеров.
+type tunnelWatchdog struct {
+	downSince time.Time
+}
+
+// check возвращает true, когда туннель без живых воркеров дольше
+// tunnelDownRestartAfter. Пока идёт получение кредов аккаунта VK (окно входа,
+// 2FA), отсчёт стоит: перезапуск оборвал бы вход, а новые креды как раз и
+// поднимут воркеров. После него отсчёт начинается заново.
+func (w *tunnelWatchdog) check(now time.Time, wasUp bool, active int32, vkAuthInFlight bool) (bool, time.Duration) {
+	if !wasUp || active > 0 || vkAuthInFlight {
+		w.downSince = time.Time{}
+		return false, 0
+	}
+	if w.downSince.IsZero() {
+		w.downSince = now
+		return false, 0
+	}
+	down := now.Sub(w.downSince)
+	return down >= tunnelDownRestartAfter, down
 }
 
 // statsLoop опрашивает core.Stats() каждые 2с и дёргает onTray callback.
@@ -956,6 +1020,9 @@ func (o *Orchestrator) doReconnect(params ConnectParams) {
 	o.reconnectTimer = nil
 	o.mu.Unlock()
 
+	// Режим VK-авторизации — текущая настройка, а не снимок упавшей сессии:
+	// иначе core.New вернул бы ядру прежний режим.
+	params = withCurrentVkAuthMode(params)
 	runtime.EventsEmit(o.appCtx, "log", "INFO", "[RECONNECT] Переподключение...")
 	if err := o.start(params, true); err != nil {
 		runtime.EventsEmit(o.appCtx, "log", "ERROR", fmt.Sprintf("[RECONNECT] Не удалось запустить: %v", err))
@@ -1002,6 +1069,8 @@ func (o *Orchestrator) handlePipelineEvent(ev core.Event) bool {
 		pc.setCurrent(o.appCtx, stepVK)
 	case "dns_error":
 		pc.setHint(stepDNS, ev.Data)
+	case "vk_auth_wait":
+		pc.waitVKAuth(o.appCtx)
 	case "vk_fatal":
 		pc.markCompleted(o.appCtx, stepDNS)
 		return pc.markFailed(o.appCtx, stepVK, false, 0, ev.Data)
@@ -1121,6 +1190,59 @@ func (o *Orchestrator) SendCaptchaResult(token string) {
 		return
 	}
 	sess.c.SolveCaptcha(token)
+}
+
+// fetchVkAccountCreds — получатель TURN-кредов аккаунта VK для ядра: тихо
+// через сохранённый вход в WebView2, окно — только если нужен вход. Всё
+// время получения (включая ожидание занятого окна VK, например открытого
+// «Войти в VK») этап VK и watchdog не обрывают сессию.
+func (o *Orchestrator) fetchVkAccountCreds(ctx context.Context, link string) (string, string, []string, error) {
+	o.beginVKAuth()
+	defer o.endVKAuth()
+	return FetchVkAccountTurnCreds(ctx, o.appCtx, link, func() {
+		log.Printf("[VK Auth] Требуется вход в аккаунт VK — войдите в открывшемся окне")
+	})
+}
+
+func (o *Orchestrator) currentPipeline() *pipelineController {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.pipeline
+}
+
+// installPipeline привязывает контроллер новой сессии под vkAuthMu:
+// если группа успела вызвать beginVKAuth до установки o.pipeline,
+// новый контроллер сразу переводится в ожидание входа VK до pipeline_start.
+func (o *Orchestrator) installPipeline(pc *pipelineController) {
+	o.vkAuthMu.Lock()
+	defer o.vkAuthMu.Unlock()
+	o.mu.Lock()
+	o.pipeline = pc
+	o.mu.Unlock()
+	if pc != nil && o.vkAuthInFlight.Load() > 0 {
+		pc.waitVKAuth(o.appCtx)
+	}
+}
+
+// beginVKAuth / endVKAuth — границы одного получения кредов аккаунта VK.
+func (o *Orchestrator) beginVKAuth() {
+	o.vkAuthMu.Lock()
+	defer o.vkAuthMu.Unlock()
+	o.vkAuthInFlight.Add(1)
+	if pc := o.currentPipeline(); pc != nil {
+		pc.waitVKAuth(o.appCtx)
+	}
+}
+
+func (o *Orchestrator) endVKAuth() {
+	o.vkAuthMu.Lock()
+	defer o.vkAuthMu.Unlock()
+	if o.vkAuthInFlight.Add(-1) > 0 {
+		return
+	}
+	if pc := o.currentPipeline(); pc != nil {
+		pc.endVKAuthWait(o.appCtx)
+	}
 }
 
 // SendTurnCreds передаёт TURN-креды от VK-аккаунта в ядро.

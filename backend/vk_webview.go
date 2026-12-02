@@ -3,15 +3,14 @@
 package backend
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
-	"net/url"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -22,410 +21,480 @@ import (
 	"github.com/wailsapp/go-webview2/webviewloader"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/sys/windows"
+
+	"wg-turn-client/core"
 )
 
-func vkLogf(format string, args ...interface{}) {
-	msg := fmt.Sprintf("[VK Auth] "+format, args...)
-	log.Printf(msg)
-	if vkAuth != nil && vkAuth.ctx != nil {
-		wailsRuntime.EventsEmit(vkAuth.ctx, "log", "INFO", msg)
+// Окно VK (WebView2) нужно для режима «Аккаунт»: TURN-креды звонка выдаёт
+// страница m.vk.com/call/join/<hash> залогиненному пользователю. Вход
+// сохраняется в профиле WebView2 (configDir()/webview2), поэтому обычно креды
+// приходят тихо, в скрытом окне. Окно показывается, только если VK просит
+// войти или креды не пришли за vkSilentGrace.
+
+const (
+	vkCallJoinURL = "https://m.vk.com/call/join/"
+	vkLoginURL    = "https://m.vk.com/"
+	// vkSilentGrace — сколько ждём кредов в скрытом окне, прежде чем показать
+	// его пользователю (страница звонка может ждать нажатия).
+	vkSilentGrace = 12 * time.Second
+	// vkLoginTimeout — предел явного входа (кнопка «Войти в VK»).
+	vkLoginTimeout = 10 * time.Minute
+	vkWindowWidth  = 800
+	vkWindowHeight = 700
+	// vkScriptAddTimeout — предел ожидания регистрации перехватчика в WebView2
+	// (обычно доли секунды).
+	vkScriptAddTimeout = 10 * time.Second
+)
+
+// vkWebViewLock — одно окно VK за раз: общий профиль WebView2 и одна
+// интерактивная сессия входа. Канал вместо sync.Mutex, чтобы ожидание
+// уважало ctx (Отключить / Stop).
+var vkWebViewLock = make(chan struct{}, 1)
+
+func acquireVkWebView(ctx context.Context) error {
+	select {
+	case vkWebViewLock <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
+func releaseVkWebView() { <-vkWebViewLock }
+
+func vkLogf(format string, args ...interface{}) {
+	msg := fmt.Sprintf("[VK Auth] "+format, args...)
+	log.Printf("%s", msg)
+	// Во время сессии log уже идёт в UI (wailsLogWriter) — не дублируем.
+	if _, inSession := log.Writer().(*wailsLogWriter); inSession {
+		return
+	}
+	if ctx := vkAuth.appCtx(); ctx != nil {
+		wailsRuntime.EventsEmit(ctx, "log", "INFO", msg)
+	}
+}
+
+// FetchVkAccountTurnCreds получает TURN-креды звонка hash через аккаунт VK.
+// Тихий путь — скрытое окно с сохранённым входом; если нужен вход, вызывает
+// onInteractive (один раз) и показывает окно. ctx отменяет ожидание и
+// закрывает окно; закрытие окна пользователем — core.ErrVkAccountAuthCancelled.
+func FetchVkAccountTurnCreds(ctx context.Context, appCtx context.Context, hash string, onInteractive func()) (user, pass string, urls []string, err error) {
+	hash = strings.TrimSpace(hash)
+	if hash == "" {
+		return "", "", nil, fmt.Errorf("empty VK call hash")
+	}
+	vkAuth.setAppCtx(appCtx)
+	if err := acquireVkWebView(ctx); err != nil {
+		return "", "", nil, err
+	}
+	defer releaseVkWebView()
+
+	if err := ctx.Err(); err != nil {
+		return "", "", nil, err
+	}
+	// Пока ждали окно, другой воркер мог уже получить креды этого хеша.
+	if u, p, cached, ok := core.GetInjectedTurnCreds(hash); ok {
+		return u, p, cached, nil
+	}
+
+	s := &vkWebSession{
+		mode:          vkModeTurn,
+		startURL:      vkCallJoinURL + hash,
+		onInteractive: onInteractive,
+	}
+	vkLogf("Получение TURN-кредов аккаунта (хеш %s...)", shortHash(hash))
+	creds, err := runVkWebViewSession(ctx, s)
+	if err != nil {
+		vkLogf("Окно VK завершилось без кредов: %v", err)
+		return "", "", nil, err
+	}
+	vkLogf("TURN-креды аккаунта получены (urls=%d)", len(creds.URLs))
+	return creds.User, creds.Pass, creds.URLs, nil
+}
+
+// VkLogin — явный вход в аккаунт VK (кнопка в настройках): видимое окно
+// m.vk.com, закрывается само после входа. Результат — событие vk_login_done
+// ("ok" или "").
 func (a *App) VkLogin() error {
-	vkAuth.mu.Lock()
-	vkAuth.ctx = a.ctx
-	vkAuth.token = ""
-	vkAuth.joinHash = ""
-	vkAuth.mu.Unlock()
-
-	vkLogf("VkLogin called")
-
+	vkAuth.setAppCtx(a.ctx)
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
 				vkLogf("PANIC: %v", r)
 			}
 		}()
-
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-
-		windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED)
-		defer windows.CoUninitialize()
-
-		a.runVkLoginWindow()
-	}()
-
-	return nil
-}
-
-func (a *App) VkCallJoin(hash string) error {
-	vkLogf("VkCallJoin called, hash=%s...", shortHash(hash))
-	oauthMu.Lock()
-	ch := callJoinReqCh
-	oauthMu.Unlock()
-	if ch != nil {
-		vkLogf("Sending hash to login window...")
-		select {
-		case ch <- hash:
-		default:
-			vkLogf("callJoinReqCh full or no receiver, dropping hash")
+		ctx, cancel := context.WithTimeout(a.ctx, vkLoginTimeout)
+		defer cancel()
+		result := ""
+		if err := acquireVkWebView(ctx); err == nil {
+			s := &vkWebSession{mode: vkModeLogin, startURL: vkLoginURL}
+			_, err = runVkWebViewSession(ctx, s)
+			releaseVkWebView()
+			if err == nil {
+				result = "ok"
+				vkLogf("Вход в VK выполнен")
+			} else {
+				vkLogf("Вход в VK не завершён: %v", err)
+			}
 		}
-	} else {
-		vkLogf("callJoinReqCh is nil, login window not running")
-	}
+		wailsRuntime.EventsEmit(a.ctx, "vk_login_done", result)
+	}()
 	return nil
 }
 
-var classCounter atomic.Int32
-
-func nextClassName() *uint16 {
-	n := classCounter.Add(1)
-	s, _ := syscall.UTF16PtrFromString(fmt.Sprintf("VkOAuthWin_%d", n))
-	return s
-}
+type vkWindowMode int
 
 const (
-	msgInitWebView2 = win.WM_APP + 2
+	vkModeTurn  vkWindowMode = iota // скрытое окно звонка, ждём turn_server
+	vkModeLogin                     // видимое окно входа, ждём /feed
 )
 
-var (
-	oauthMu       sync.Mutex
-	oauthDone     chan struct{}
-	navHeld       *navStartingHandler
-	oauthTokenCh  chan<- tokenDetail
-	turnCredsCh   chan<- string
-	loginDoneCh   chan<- struct{} // signals login completed
-	callJoinReqCh chan string     // receives call/join hash from VkCallJoin
-	oauthHwnd     win.HWND
-)
+// vkWebSession — состояние одного окна VK. Живёт на своём STA-потоке; из
+// других горутин трогаются только атомарные поля.
+type vkWebSession struct {
+	mode          vkWindowMode
+	startURL      string
+	onInteractive func()
 
-const interceptorScript = `
-(function() {
-	if (window.__wdtt_turn_interceptor) return;
-	window.__wdtt_turn_interceptor = true;
+	hwnd           win.HWND
+	closeRequested atomic.Bool // WM_CLOSE: пользователь закрыл окно или CancelVkOAuth
 
-	// ── Turn server interceptor ──
-	function sendPayload(payload) {
-		try {
-			window.chrome.webview.postMessage(JSON.stringify({turndata: payload}));
-		} catch(e) {
-			window.__wdtt_turndata = payload;
-		}
+	navs        chan string           // адреса из NavigationStarting
+	turn        chan turnCredsPayload // креды из перехватчика страницы
+	callErr     chan error            // VK ответил странице, что звонок недоступен
+	scriptAdded chan uintptr          // HRESULT регистрации перехватчика
+}
+
+// vkActiveSession — открытое сейчас окно (не больше одного, см. vkWebViewLock):
+// по нему оконная процедура находит сессию.
+var vkActiveSession atomic.Pointer[vkWebSession]
+
+// runVkWebViewSession запускает окно на отдельном OS-потоке с COM STA и
+// ждёт результата. Поток не отпускается (LockOSThread без Unlock): после
+// выхода горутины Go завершит его вместе с очередью сообщений и состоянием COM.
+func runVkWebViewSession(ctx context.Context, s *vkWebSession) (turnCredsPayload, error) {
+	type result struct {
+		creds turnCredsPayload
+		err   error
 	}
-	function tryEmitTurnServer(data) {
-		if (!data) return;
-		var ts = data.turn_server;
-		if (!ts && data.response && data.response.turn_server) {
-			ts = data.response.turn_server;
-		}
-		if (ts && ts.username && ts.credential && ts.urls && ts.urls.length > 0) {
-			var payload = btoa(unescape(encodeURIComponent(JSON.stringify({u:ts.username, p:ts.credential, urls:ts.urls}))));
-			sendPayload(payload);
-		}
-	}
-	var origFetch = window.fetch;
-	window.fetch = async function() {
-		var response = await origFetch.apply(this, arguments);
-		try {
-			var clone = response.clone();
-			var text = await clone.text();
-			if (text && text.indexOf('turn_server') !== -1) {
-				tryEmitTurnServer(JSON.parse(text));
-			}
-		} catch(e) {}
-		return response;
-	};
-	var origXHROpen = XMLHttpRequest.prototype.open;
-	var origXHRSend = XMLHttpRequest.prototype.send;
-	XMLHttpRequest.prototype.open = function(method, url) {
-		this._wdtt_url = url;
-		return origXHROpen.apply(this, arguments);
-	};
-	XMLHttpRequest.prototype.send = function() {
-		var xhr = this;
-		xhr.addEventListener('load', function() {
-			try {
-				if (!xhr.responseText || xhr.responseText.indexOf('turn_server') === -1) return;
-				tryEmitTurnServer(JSON.parse(xhr.responseText));
-			} catch(e) {}
-		});
-		return origXHRSend.apply(this, arguments);
-	};
-
-	// ── WebSocket interceptor ──
-	var origWS = window.WebSocket;
-	window.WebSocket = function(url, protocols) {
-		var ws = protocols ? new origWS(url, protocols) : new origWS(url);
-		ws.addEventListener('message', function(event) {
-			try {
-				var data = JSON.parse(event.data);
-				tryEmitTurnServer(data);
-			} catch(e) {}
-		});
-		return ws;
-	};
-})();
-`
-
-func (a *App) runVkLoginWindow() {
-	vkLogf("RegisterClassEx...")
-	hInst := win.GetModuleHandle(nil)
-	classNamePtr := nextClassName()
-	wc := win.WNDCLASSEX{
-		CbSize:        uint32(unsafe.Sizeof(win.WNDCLASSEX{})),
-		Style:         win.CS_HREDRAW | win.CS_VREDRAW,
-		LpfnWndProc:   windows.NewCallback(oauthWndProc),
-		HInstance:     hInst,
-		HCursor:       win.LoadCursor(0, win.MAKEINTRESOURCE(32512)),
-		HbrBackground: win.HBRUSH(win.COLOR_WINDOW + 1),
-		LpszClassName: classNamePtr,
-	}
-	if atom := win.RegisterClassEx(&wc); atom == 0 {
-		vkLogf("RegisterClassEx failed")
-		return
-	}
-	defer win.UnregisterClass(classNamePtr)
-
-	vkLogf("CreateWindowEx...")
-	hwnd := win.CreateWindowEx(
-		win.WS_EX_DLGMODALFRAME, classNamePtr,
-		syscall.StringToUTF16Ptr("VK Авторизация"),
-		win.WS_OVERLAPPED|win.WS_CAPTION|win.WS_SYSMENU|win.WS_MINIMIZEBOX,
-		win.CW_USEDEFAULT, win.CW_USEDEFAULT, 800, 700,
-		0, 0, hInst, nil,
-	)
-	if hwnd == 0 {
-		vkLogf("CreateWindowEx failed")
-		return
-	}
-	defer a.setOAuthWindowHWND(0)
-	defer win.DestroyWindow(hwnd)
-
-	win.ShowWindow(hwnd, win.SW_SHOW)
-	centerWindow(hwnd)
-	a.setOAuthWindowHWND(hwnd)
-
-	tokenCh := make(chan tokenDetail, 1)
-	loginCh := make(chan struct{}, 1)
-	done := make(chan struct{})
-
-	oauthMu.Lock()
-	oauthDone = done
-	oauthHwnd = hwnd
-	oauthTokenCh = tokenCh
-	loginDoneCh = loginCh
-	oauthMu.Unlock()
-	defer func() {
-		oauthMu.Lock()
-		oauthDone = nil
-		oauthHwnd = 0
-		oauthTokenCh = nil
-		loginDoneCh = nil
-		turnCredsCh = nil
-		callJoinReqCh = nil
-		oauthMu.Unlock()
-	}()
-
-	vkLogf("Creating edge.Chromium...")
-	var chrome *edge.Chromium
-	chrome = edge.NewChromium()
-	chrome.SetErrorCallback(func(err error) {
-		vkLogf("Chromium error: %v", err)
-	})
-	*(*uintptr)(unsafe.Pointer(chrome)) = uintptr(hwnd)
-	// Cleanup chrome BEFORE DestroyWindow to prevent envHandler or message
-	// callbacks from using a destroyed HWND or stale COM references.
-	defer func() {
-		*(*uintptr)(unsafe.Pointer(chrome)) = 0
-		chrome.MessageCallback = nil
-		chrome.SetErrorCallback(nil)
-	}()
-
-	webviewloader.CreateCoreWebView2EnvironmentWithOptions(&envHandler{
-		chrome: chrome,
-		hwnd:   hwnd,
-		token:  tokenCh,
-	}, webviewloader.WithUserDataFolder(filepath.Join(configDir(), "webview2")))
-
-	vkLogf("Starting msg pump (waiting for controller)...")
-	for {
-		var msg win.MSG
-		for win.PeekMessage(&msg, 0, 0, 0, win.PM_REMOVE) {
-			if msg.Message == win.WM_QUIT {
-				vkLogf("WM_QUIT received")
-				return
-			}
-			win.TranslateMessage(&msg)
-			win.DispatchMessage(&msg)
-		}
-		select {
-		case <-done:
-			vkLogf("Окно закрыто, вход отменён")
-			wailsRuntime.EventsEmit(a.ctx, "vk_login_done", "")
-			return
-		default:
-		}
-		if chrome.GetController() != nil {
-			break
-		}
-		select {
-		case td := <-tokenCh:
-			if td.token == "" {
-				vkLogf("Environment creation failed")
-				wailsRuntime.EventsEmit(a.ctx, "vk_login_done", "")
-			}
-			return
-		default:
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	vkLogf("Controller ready, initializing webview...")
-	ctrl := chrome.GetController()
-	webview, err := ctrl.GetCoreWebView2()
-	if err != nil {
-		vkLogf("GetCoreWebView2 failed: %v", err)
-		return
-	}
-	vkLogf("Got webview")
-
-	addNavStarting(webview)
-
-	chrome.MessageCallback = func(message string, sender *edge.ICoreWebView2, args *edge.ICoreWebView2WebMessageReceivedEventArgs) {
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					vkLogf("PANIC in MessageCallback: %v", r)
-				}
-			}()
-			var pd struct {
-				Turndata string `json:"turndata"`
-			}
-			if err := json.Unmarshal([]byte(message), &pd); err != nil || pd.Turndata == "" {
-				return
-			}
-			raw, err := base64.StdEncoding.DecodeString(pd.Turndata)
-			if err != nil {
-				vkLogf("turndata base64 decode error: %v", err)
-				return
-			}
-			var tcp turnCredsPayload
-			if err := json.Unmarshal(raw, &tcp); err != nil {
-				vkLogf("turndata json decode error: %v", err)
-				return
-			}
-			vkLogf("TURN creds received via postMessage")
-			tcpRaw, _ := json.Marshal(tcp)
-			finalB64 := base64.StdEncoding.EncodeToString(tcpRaw)
-			hash := ""
-			vkAuth.mu.Lock()
-			hash = vkAuth.joinHash
-			vkAuth.mu.Unlock()
-			out := fmt.Sprintf("%s|%s", hash, finalB64)
-			if ch := turnCredsCh; ch != nil {
+	done := make(chan result, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
 				select {
-				case ch <- out:
+				case done <- result{err: fmt.Errorf("VK WebView panic: %v", r)}:
 				default:
-					vkLogf("turnCredsCh full or no receiver, dropping TURN creds")
 				}
 			}
 		}()
-	}
-
-	settings, err := webview.GetSettings()
-	if err == nil {
-		settings.PutAreDevToolsEnabled(false)
-		settings.PutAreDefaultContextMenusEnabled(false)
-		vkLogf("Settings updated")
-	}
-	ctrl.PutIsVisible(true)
-	bounds := edge.Rect{Left: 0, Top: 0, Right: 800, Bottom: 700}
-	ctrl.PutBounds(bounds)
-
-	if err := webview.AddScriptToExecuteOnDocumentCreated(interceptorScript, nil); err != nil {
-		vkLogf("AddScriptToExecuteOnDocumentCreated failed: %v", err)
-	} else {
-		vkLogf("AddScriptToExecuteOnDocumentCreated done")
-	}
-
-	callJoinCh := make(chan string, 1)
-	turnCh := make(chan string, 1)
-
-	oauthMu.Lock()
-	callJoinReqCh = callJoinCh
-	turnCredsCh = turnCh
-	oauthMu.Unlock()
-	vkLogf("Channels set, entering message pump...")
-
-	vkLogf("Navigating to m.vk.com for login...")
-	if err := webview.Navigate("https://m.vk.com/"); err != nil {
-		vkLogf("Navigate failed: %v", err)
-		return
-	}
-
-	loggedIn := false
-	turnDone := false
-
-	for {
-		var msg win.MSG
-		for win.PeekMessage(&msg, 0, 0, 0, win.PM_REMOVE) {
-			if msg.Message == win.WM_QUIT {
-				return
-			}
-			win.TranslateMessage(&msg)
-			win.DispatchMessage(&msg)
-		}
-
-		select {
-		case <-done:
-			vkLogf("Окно закрыто")
-			if !loggedIn {
-				wailsRuntime.EventsEmit(a.ctx, "vk_login_done", "")
-			}
+		runtime.LockOSThread()
+		if err := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED); err != nil {
+			done <- result{err: fmt.Errorf("CoInitializeEx: %w", err)}
 			return
+		}
+		defer windows.CoUninitialize()
+		creds, err := s.run(ctx)
+		done <- result{creds, err}
+	}()
+	r := <-done
+	return r.creds, r.err
+}
+
+var vkClassCounter atomic.Int32
+
+// run — окно и цикл сообщений сессии. Вызывается на STA-потоке.
+func (s *vkWebSession) run(ctx context.Context) (turnCredsPayload, error) {
+	var none turnCredsPayload
+	s.navs = make(chan string, 32)
+	s.turn = make(chan turnCredsPayload, 1)
+	s.callErr = make(chan error, 1)
+	s.scriptAdded = make(chan uintptr, 1)
+
+	hInst := win.GetModuleHandle(nil)
+	className, _ := syscall.UTF16PtrFromString(fmt.Sprintf("WdttVkWin_%d", vkClassCounter.Add(1)))
+	wc := win.WNDCLASSEX{
+		CbSize:        uint32(unsafe.Sizeof(win.WNDCLASSEX{})),
+		Style:         win.CS_HREDRAW | win.CS_VREDRAW,
+		LpfnWndProc:   windows.NewCallback(vkWndProc),
+		HInstance:     hInst,
+		HCursor:       win.LoadCursor(0, win.MAKEINTRESOURCE(32512)),
+		HbrBackground: win.HBRUSH(win.COLOR_WINDOW + 1),
+		LpszClassName: className,
+	}
+	if atom := win.RegisterClassEx(&wc); atom == 0 {
+		return none, fmt.Errorf("RegisterClassEx failed")
+	}
+	defer win.UnregisterClass(className)
+
+	vkActiveSession.Store(s)
+	defer vkActiveSession.CompareAndSwap(s, nil)
+
+	// Окно создаётся скрытым (без WS_VISIBLE): тихий путь не мелькает.
+	s.hwnd = win.CreateWindowEx(
+		win.WS_EX_DLGMODALFRAME, className,
+		syscall.StringToUTF16Ptr("VK Авторизация"),
+		win.WS_OVERLAPPED|win.WS_CAPTION|win.WS_SYSMENU|win.WS_MINIMIZEBOX,
+		win.CW_USEDEFAULT, win.CW_USEDEFAULT, vkWindowWidth, vkWindowHeight,
+		0, 0, hInst, nil,
+	)
+	if s.hwnd == 0 {
+		return none, fmt.Errorf("CreateWindowEx failed")
+	}
+	defer win.DestroyWindow(s.hwnd)
+	vkAuth.setWindowHWND(s.hwnd)
+	defer vkAuth.setWindowHWND(0)
+
+	chrome := edge.NewChromium()
+	envErr := make(chan error, 1)
+	chrome.SetErrorCallback(func(err error) {
+		select {
+		case envErr <- err:
 		default:
 		}
-
-		if !loggedIn {
-			select {
-			case <-loginCh:
-				vkLogf("Login detected, hiding window")
-				loggedIn = true
-				win.ShowWindow(hwnd, win.SW_HIDE)
-				wailsRuntime.EventsEmit(a.ctx, "vk_login_done", "ok")
-			default:
-			}
-		} else {
-			select {
-			case hash := <-callJoinCh:
-				vkAuth.mu.Lock()
-				vkAuth.joinHash = hash
-				vkAuth.mu.Unlock()
-				callURL := fmt.Sprintf("https://m.vk.com/call/join/%s", hash)
-				vkLogf("Navigating to call/join, showing window...")
-				win.ShowWindow(hwnd, win.SW_SHOW)
-				win.SetForegroundWindow(hwnd)
-				if err := webview.Navigate(callURL); err != nil {
-					vkLogf("Navigate failed: %v", err)
-				}
-			case payload := <-turnCh:
-				if turnDone {
-					continue
-				}
-				turnDone = true
-				vkLogf("TURN creds received, emitting...")
-				wailsRuntime.EventsEmit(a.ctx, "vk_turn_creds", payload)
-				if a.orch != nil {
-					a.orch.SendTurnCreds(payload)
-				}
-			default:
-			}
+	})
+	*(*uintptr)(unsafe.Pointer(chrome)) = uintptr(s.hwnd)
+	// webview — наша ссылка на ICoreWebView2 (GetCoreWebView2), nil до неё.
+	var webview *edge.ICoreWebView2
+	// Порядок закрытия: ShuttingDown → Close контроллера → освобождение
+	// нашей COM-ссылки webview → окно (DestroyWindow, defer выше).
+	defer func() {
+		chrome.MessageCallback = nil
+		chrome.ShuttingDown()
+		if ctrl := chrome.GetController(); ctrl != nil {
+			closeWebViewController(ctrl)
 		}
+		if webview != nil {
+			webview.Release()
+		}
+		*(*uintptr)(unsafe.Pointer(chrome)) = 0
+		chrome.SetErrorCallback(nil)
+		// Обработчики событий, которые держал WebView2, — поля chrome.
+		runtime.KeepAlive(chrome)
+	}()
 
+	if err := webviewloader.CreateCoreWebView2EnvironmentWithOptions(
+		&vkEnvHandler{chrome: chrome, errCh: envErr},
+		webviewloader.WithUserDataFolder(filepath.Join(configDir(), "webview2")),
+	); err != nil {
+		return none, fmt.Errorf("WebView2 environment: %w", err)
+	}
+
+	for chrome.GetController() == nil {
+		if err := s.pump(ctx); err != nil {
+			return none, err
+		}
+		select {
+		case err := <-envErr:
+			return none, fmt.Errorf("WebView2: %w", err)
+		default:
+		}
 		time.Sleep(5 * time.Millisecond)
 	}
+
+	ctrl := chrome.GetController()
+	wv, err := ctrl.GetCoreWebView2()
+	if err != nil {
+		return none, fmt.Errorf("GetCoreWebView2: %w", err)
+	}
+	webview = wv
+	if settings, err := webview.GetSettings(); err == nil && settings != nil {
+		settings.PutAreDevToolsEnabled(false)
+		settings.PutAreDefaultContextMenusEnabled(false)
+		settings.Release()
+	}
+	var rc win.RECT
+	win.GetClientRect(s.hwnd, &rc)
+	ctrl.PutBounds(edge.Rect{Left: 0, Top: 0, Right: rc.Right - rc.Left, Bottom: rc.Bottom - rc.Top})
+	ctrl.PutIsVisible(true)
+
+	addNavStarting(webview)
+
+	if s.mode == vkModeTurn {
+		chrome.MessageCallback = func(message string, _ *edge.ICoreWebView2, _ *edge.ICoreWebView2WebMessageReceivedEventArgs) {
+			if creds, ok := parseTurnMessage(message); ok {
+				select {
+				case s.turn <- creds:
+				default:
+				}
+				return
+			}
+			if callErr, ok := parseCallErrorMessage(message); ok {
+				select {
+				case s.callErr <- callErr:
+				default:
+				}
+			}
+		}
+		// Перехватчик должен стоять до первой загрузки страницы звонка, иначе
+		// ответ с turn_server может прийти раньше него: ждём подтверждения
+		// регистрации и только потом Navigate.
+		if err := s.addScriptAndWait(ctx, webview, interceptorScript); err != nil {
+			return none, fmt.Errorf("inject interceptor: %w", err)
+		}
+	} else {
+		s.show()
+	}
+
+	if err := webview.Navigate(s.startURL); err != nil {
+		return none, fmt.Errorf("Navigate: %w", err)
+	}
+
+	shown := s.mode == vkModeLogin
+	interactive := false
+	graceUntil := time.Now().Add(vkSilentGrace)
+	showInteractive := func(why string) {
+		if !interactive {
+			interactive = true
+			vkLogf("Нужен вход в VK (%s) — показываю окно", why)
+			if s.onInteractive != nil {
+				s.onInteractive()
+			}
+		}
+		shown = true
+		s.show()
+	}
+
+	for {
+		if err := s.pump(ctx); err != nil {
+			return none, err
+		}
+		select {
+		case creds := <-s.turn:
+			return creds, nil
+		case err := <-s.callErr:
+			return none, err
+		default:
+		}
+		for drained := false; !drained; {
+			select {
+			case uri := <-s.navs:
+				switch {
+				case s.mode == vkModeLogin:
+					if isVkLoggedIn(uri) {
+						return none, nil
+					}
+				case shown && isVkLoggedIn(uri):
+					// Вход выполнен — прячем окно и возвращаемся к звонку.
+					// Если звонок ждёт нажатия, окно покажется снова по vkSilentGrace.
+					vkLogf("Вход в VK выполнен, открываю звонок")
+					shown = false
+					win.ShowWindow(s.hwnd, win.SW_HIDE)
+					graceUntil = time.Now().Add(vkSilentGrace)
+					if err := webview.Navigate(s.startURL); err != nil {
+						return none, fmt.Errorf("Navigate: %w", err)
+					}
+				case !shown && isVkLoginURL(uri):
+					showInteractive("страница входа")
+				}
+			default:
+				drained = true
+			}
+		}
+		if s.mode == vkModeTurn && !shown && time.Now().After(graceUntil) {
+			showInteractive("креды не пришли")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// addScriptAndWait регистрирует скрипт для каждой новой страницы и ждёт
+// подтверждения WebView2 (регистрация асинхронная), продолжая обрабатывать
+// сообщения окна: COM-колбэк приходит через очередь этого потока.
+func (s *vkWebSession) addScriptAndWait(ctx context.Context, wv *edge.ICoreWebView2, script string) error {
+	if err := addScriptToExecuteOnDocumentCreated(wv, script); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(vkScriptAddTimeout)
+	for {
+		if err := s.pump(ctx); err != nil {
+			return err
+		}
+		select {
+		case hr := <-s.scriptAdded:
+			if int32(hr) < 0 {
+				return fmt.Errorf("WebView2 rejected script: hr=0x%08x", uint32(hr))
+			}
+			return nil
+		default:
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("WebView2 did not confirm script registration in %v", vkScriptAddTimeout)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// pump обрабатывает сообщения окна. Ошибка — пора закрываться: ctx отменён
+// (Отключить, Stop, выход) или пользователь закрыл окно.
+func (s *vkWebSession) pump(ctx context.Context) error {
+	var msg win.MSG
+	for win.PeekMessage(&msg, 0, 0, 0, win.PM_REMOVE) {
+		win.TranslateMessage(&msg)
+		win.DispatchMessage(&msg)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.closeRequested.Load() {
+		return core.ErrVkAccountAuthCancelled
+	}
+	return nil
+}
+
+func (s *vkWebSession) show() {
+	centerWindow(s.hwnd)
+	win.ShowWindow(s.hwnd, win.SW_SHOW)
+	win.SetForegroundWindow(s.hwnd)
+}
+
+// parseTurnMessage разбирает сообщение перехватчика {"turndata": base64(JSON)}.
+func parseTurnMessage(message string) (turnCredsPayload, bool) {
+	var pd struct {
+		Turndata string `json:"turndata"`
+	}
+	if err := json.Unmarshal([]byte(message), &pd); err != nil || pd.Turndata == "" {
+		return turnCredsPayload{}, false
+	}
+	raw, err := base64.StdEncoding.DecodeString(pd.Turndata)
+	if err != nil {
+		return turnCredsPayload{}, false
+	}
+	var creds turnCredsPayload
+	if err := json.Unmarshal(raw, &creds); err != nil {
+		return turnCredsPayload{}, false
+	}
+	if creds.User == "" || creds.Pass == "" || len(creds.URLs) == 0 {
+		return turnCredsPayload{}, false
+	}
+	return creds, true
+}
+
+// parseCallErrorMessage разбирает сообщение перехватчика
+// {"callerror": {"code": 951, "msg": "..."}}: VK ответил странице, что звонок
+// не найден или завершён. Такой хеш мёртв и в режиме аккаунта — ядро сразу
+// переходит к следующему хешу (core.CallUnavailableError), не дожидаясь
+// таймаута окна.
+func parseCallErrorMessage(message string) (*core.CallUnavailableError, bool) {
+	var pd struct {
+		CallError *struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+		} `json:"callerror"`
+	}
+	if err := json.Unmarshal([]byte(message), &pd); err != nil || pd.CallError == nil {
+		return nil, false
+	}
+	if !isDeadCallCode(pd.CallError.Code) {
+		return nil, false
+	}
+	return &core.CallUnavailableError{Code: pd.CallError.Code, Message: pd.CallError.Msg}, true
+}
+
+// isDeadCallCode — коды VK «звонок не найден / завершён»: 951, 954 и 9xxx,
+// кроме 9005 (запрет анонимных звонков — не про конкретный хеш). Тот же
+// набор проверяет interceptorScript.
+func isDeadCallCode(code int) bool {
+	return code == 951 || code == 954 || (code >= 9000 && code <= 9999 && code != 9005)
 }
 
 func centerWindow(hwnd win.HWND) {
@@ -438,63 +507,168 @@ func centerWindow(hwnd win.HWND) {
 	win.MoveWindow(hwnd, (sw-w)/2, (sh-h)/2, w, h, true)
 }
 
-func oauthWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
-	switch msg {
-	case msgInitWebView2:
-		return 0
-	case win.WM_CLOSE:
-		oauthMu.Lock()
-		if oauthDone != nil {
-			close(oauthDone)
+func vkWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
+	if msg == win.WM_CLOSE {
+		// Окно уничтожает цикл сессии после закрытия WebView2.
+		if s := vkActiveSession.Load(); s != nil && s.hwnd == hwnd {
+			s.closeRequested.Store(true)
 		}
-		oauthMu.Unlock()
-		return win.DefWindowProc(hwnd, msg, wParam, lParam)
-	case win.WM_DESTROY:
-		win.PostQuitMessage(0)
 		return 0
 	}
 	return win.DefWindowProc(hwnd, msg, wParam, lParam)
 }
 
-// ─── Env handler: forwards created environment to edge Chromium ───
+const interceptorScript = `
+(function() {
+	if (window.__wdtt_turn_interceptor) return;
+	window.__wdtt_turn_interceptor = true;
 
-type envHandler struct {
+	function post(obj) {
+		try {
+			window.chrome.webview.postMessage(JSON.stringify(obj));
+		} catch(e) {}
+	}
+	function tryEmitTurnServer(data) {
+		if (!data) return;
+		var ts = data.turn_server;
+		if (!ts && data.response && data.response.turn_server) {
+			ts = data.response.turn_server;
+		}
+		if (!ts || !ts.username || !ts.credential) return;
+		var urls = ts.urls;
+		if (typeof urls === 'string') urls = [urls];
+		if (!urls || !urls.length) return;
+		var payload = btoa(unescape(encodeURIComponent(JSON.stringify({u:ts.username, p:ts.credential, urls:urls}))));
+		post({turndata: payload});
+	}
+	// Ответ API звонка с ошибкой «звонок не найден / завершён» (951, 954,
+	// 9xxx кроме 9005): сообщаем приложению, чтобы оно не ждало кредов
+	// мёртвой ссылки. Набор кодов совпадает с isDeadCallCode в Go.
+	function isVKOrOKHost(host) {
+		host = String(host || '').toLowerCase();
+		return host === 'vk.com' || host.endsWith('.vk.com') ||
+			host === 'vk.ru' || host.endsWith('.vk.ru') ||
+			host === 'vk.me' || host.endsWith('.vk.me') ||
+			host === 'okcdn.ru' || host.endsWith('.okcdn.ru') ||
+			host === 'ok.ru' || host.endsWith('.ok.ru');
+	}
+	function isCallURL(raw) {
+		try {
+			var u = new URL(String(raw || ''), location.href);
+			if (!isVKOrOKHost(u.hostname)) return false;
+			var path = u.pathname.toLowerCase();
+			if (path.indexOf('/method/calls.') === 0 ||
+				path.indexOf('/method/messages.getcall') === 0 ||
+				path.indexOf('/method/messages.getanonymcall') === 0 ||
+				path.indexOf('/call/join') !== -1) {
+				return true;
+			}
+			var method = (u.searchParams.get('method') || '').toLowerCase();
+			return method.indexOf('vchat.') === 0 ||
+				method.indexOf('calls.') === 0 ||
+				method.indexOf('messages.getcall') === 0 ||
+				method.indexOf('messages.getanonymcall') === 0;
+		} catch(e) {
+			return false;
+		}
+	}
+	function tryEmitCallError(data) {
+		var err = data && data.error;
+		if (!err || typeof err !== 'object') return;
+		var code = parseInt(err.error_code, 10);
+		if (!(code === 951 || code === 954 || (code >= 9000 && code <= 9999 && code !== 9005))) return;
+		post({callerror: {code: code, msg: String(err.error_msg || '')}});
+	}
+	function inspect(text, url) {
+		if (typeof text !== 'string') return;
+		var hasTurn = text.indexOf('turn_server') !== -1;
+		var hasErr = text.indexOf('error_code') !== -1 && isCallURL(url);
+		if (!hasTurn && !hasErr) return;
+		var data;
+		try { data = JSON.parse(text); } catch(e) { return; }
+		if (hasTurn) tryEmitTurnServer(data);
+		if (hasErr) tryEmitCallError(data);
+	}
+
+	var origFetch = window.fetch;
+	window.fetch = async function() {
+		var response = await origFetch.apply(this, arguments);
+		try {
+			var url = response.url;
+			response.clone().text().then(function(text) { inspect(text, url); }, function(){});
+		} catch(e) {}
+		return response;
+	};
+	var origXHRSend = XMLHttpRequest.prototype.send;
+	XMLHttpRequest.prototype.send = function() {
+		var xhr = this;
+		xhr.addEventListener('load', function() {
+			try {
+				if (xhr.responseType === '' || xhr.responseType === 'text') inspect(xhr.responseText, xhr.responseURL);
+			} catch(e) {}
+		});
+		return origXHRSend.apply(this, arguments);
+	};
+	var origWS = window.WebSocket;
+	window.WebSocket = function(url, protocols) {
+		var ws = protocols ? new origWS(url, protocols) : new origWS(url);
+		ws.addEventListener('message', function(event) { inspect(event.data, url); });
+		return ws;
+	};
+	window.WebSocket.prototype = origWS.prototype;
+	window.WebSocket.CONNECTING = origWS.CONNECTING;
+	window.WebSocket.OPEN = origWS.OPEN;
+	window.WebSocket.CLOSING = origWS.CLOSING;
+	window.WebSocket.CLOSED = origWS.CLOSED;
+})();
+`
+
+// ─── Env handler: передаёт созданное окружение в edge.Chromium ───
+
+type vkEnvHandler struct {
 	chrome *edge.Chromium
-	hwnd   win.HWND
-	token  chan<- tokenDetail
+	errCh  chan<- error
 }
 
-func (h *envHandler) EnvironmentCompleted(errorCode webviewloader.HRESULT, createdEnvironment *webviewloader.ICoreWebView2Environment) webviewloader.HRESULT {
+func (h *vkEnvHandler) EnvironmentCompleted(errorCode webviewloader.HRESULT, createdEnvironment *webviewloader.ICoreWebView2Environment) webviewloader.HRESULT {
 	if errorCode != 0 || createdEnvironment == nil {
-		vkLogf("Environment error: hr=%d", errorCode)
 		select {
-		case h.token <- tokenDetail{}:
+		case h.errCh <- fmt.Errorf("environment creation failed: hr=0x%08x", uint32(errorCode)):
 		default:
 		}
 		return webviewloader.HRESULT(windows.S_OK)
 	}
-
-	vkLogf("Environment created, forwarding to edge Chromium...")
-
-	// AddRef to keep environment alive
-	createdEnvironment.AddRef()
-
-	// Cast to edge's ICoreWebView2Environment (same memory layout)
+	// Тот же COM-объект в раскладке edge; Chromium сам делает AddRef.
 	envEdge := (*edge.ICoreWebView2Environment)(unsafe.Pointer(createdEnvironment))
-
-	// Call Chromium's EnvironmentCompleted — this will CreateCoreWebView2Controller
 	h.chrome.EnvironmentCompleted(0, envEdge)
-
-	vkLogf("EnvironmentCompleted forwarded, controller creation in progress...")
-
 	return webviewloader.HRESULT(windows.S_OK)
 }
 
-// ─── AddNavigationStarting via raw vtbl ───
+// ─── ICoreWebView2Controller::Close через vtbl (в edge метода нет) ───
 
+type rawControllerVtbl struct {
+	_     [24]uintptr // IUnknown (3) + методы до Close (21)
+	Close uintptr
+}
+
+type rawController struct {
+	vtbl *rawControllerVtbl
+}
+
+func closeWebViewController(ctrl *edge.ICoreWebView2Controller) {
+	rc := (*rawController)(unsafe.Pointer(ctrl))
+	syscall.SyscallN(rc.vtbl.Close, uintptr(unsafe.Pointer(ctrl)))
+}
+
+// ─── AddNavigationStarting через vtbl ───
+
+// rawWv2Vtbl — начало vtbl ICoreWebView2 (порядок — WebView2.h, он же
+// iCoreWebView2Vtbl в go-webview2/pkg/edge).
 type rawWv2Vtbl struct {
-	_              [7]uintptr
-	AddNavStarting uintptr
+	_                                   [7]uintptr // IUnknown (3) + get_Settings … NavigateToString (4)
+	AddNavStarting                      uintptr    // 7
+	_                                   [19]uintptr
+	AddScriptToExecuteOnDocumentCreated uintptr // 27
 }
 
 type rawWebView struct {
@@ -502,7 +676,7 @@ type rawWebView struct {
 }
 
 type rawNavArgsVtbl struct {
-	_ [3]uintptr
+	_          [3]uintptr
 	GetUri_    uintptr
 	_          uintptr
 	_          uintptr
@@ -519,20 +693,38 @@ type eventToken struct{ value int64 }
 
 func addNavStarting(wv *edge.ICoreWebView2) {
 	ov := (*rawWebView)(unsafe.Pointer(wv))
-	navH := &navStartingHandler{vtbl: &navStartingHandlerFn}
-	navHeld = navH
 	var token eventToken
 	hr, _, _ := syscall.SyscallN(
 		ov.vtbl.AddNavStarting,
 		uintptr(unsafe.Pointer(wv)),
-		uintptr(unsafe.Pointer(navH)),
+		uintptr(unsafe.Pointer(&vkNavHandler)),
 		uintptr(unsafe.Pointer(&token)),
 	)
 	if int32(hr) < 0 {
-		vkLogf("AddNavigationStarting failed hr=%d", int32(hr))
-	} else {
-		vkLogf("AddNavigationStarting done")
+		vkLogf("AddNavigationStarting failed hr=0x%08x", uint32(hr))
 	}
+}
+
+// addScriptToExecuteOnDocumentCreated — тот же вызов, что и в edge, но с
+// нашим обработчиком завершения (тип обработчика в edge не экспортирован).
+// Результат придёт в scriptAdded активной сессии.
+func addScriptToExecuteOnDocumentCreated(wv *edge.ICoreWebView2, script string) error {
+	js, err := windows.UTF16PtrFromString(script)
+	if err != nil {
+		return err
+	}
+	ov := (*rawWebView)(unsafe.Pointer(wv))
+	hr, _, _ := syscall.SyscallN(
+		ov.vtbl.AddScriptToExecuteOnDocumentCreated,
+		uintptr(unsafe.Pointer(wv)),
+		uintptr(unsafe.Pointer(js)),
+		uintptr(unsafe.Pointer(&vkScriptAddedHandler)),
+	)
+	runtime.KeepAlive(js)
+	if int32(hr) < 0 {
+		return fmt.Errorf("AddScriptToExecuteOnDocumentCreated hr=0x%08x", uint32(hr))
+	}
+	return nil
 }
 
 type wv2IUnknownVtbl struct {
@@ -546,9 +738,14 @@ type navStartingHandlerVtbl struct {
 	Invoke uintptr
 }
 
+// navStartingHandler — COM-обработчик NavigationStarting. Один статический
+// объект на процесс (COM держит на него указатель, его нельзя отдавать GC);
+// адрес передаётся открытой сейчас сессии (vkActiveSession).
 type navStartingHandler struct {
 	vtbl *navStartingHandlerVtbl
 }
+
+var vkNavHandler = navStartingHandler{vtbl: &navStartingHandlerFn}
 
 var navStartingHandlerFn = navStartingHandlerVtbl{
 	wv2IUnknownVtbl{
@@ -559,51 +756,57 @@ var navStartingHandlerFn = navStartingHandlerVtbl{
 	windows.NewCallback(navStartingHandlerInvoke),
 }
 
-func navStartingHandlerQI(this, refiid, object uintptr) uintptr {
-	*(*uintptr)(unsafe.Pointer(object)) = this
+func navStartingHandlerQI(this uintptr, refiid uintptr, object *uintptr) uintptr {
+	*object = this
 	return 0
 }
 func navStartingHandlerAddRef(this uintptr) uintptr  { return 1 }
 func navStartingHandlerRelease(this uintptr) uintptr { return 1 }
 
-type tokenDetail struct {
-	token string
-	uuid  string
+// scriptAddedHandler — COM-обработчик завершения
+// AddScriptToExecuteOnDocumentCreated. Статический, как vkNavHandler.
+type scriptAddedHandler struct {
+	vtbl *navStartingHandlerVtbl // та же раскладка: IUnknown + Invoke
 }
 
-func isVkLoggedIn(uri string) bool {
-	// Only m.vk.com/feed (and variations with query/hash) means fully logged in.
-	// Intermediary pages (SMS confirmation, etc.) are on m.vk.com/* paths too,
-	// so we must be very specific — only /feed is the canonical post-login page.
-	if !strings.Contains(uri, "m.vk.com/feed") {
-		return false
-	}
-	u, err := url.Parse(uri)
-	if err != nil {
-		return false
-	}
-	return strings.TrimPrefix(u.Path, "/") == "feed"
+var vkScriptAddedHandler = scriptAddedHandler{vtbl: &scriptAddedHandlerFn}
+
+var scriptAddedHandlerFn = navStartingHandlerVtbl{
+	wv2IUnknownVtbl{
+		windows.NewCallback(navStartingHandlerQI),
+		windows.NewCallback(navStartingHandlerAddRef),
+		windows.NewCallback(navStartingHandlerRelease),
+	},
+	windows.NewCallback(scriptAddedHandlerInvoke),
 }
 
-func navStartingHandlerInvoke(this, sender, argsPtr uintptr) uintptr {
-	args := (*rawNavArgs)(unsafe.Pointer(argsPtr))
+// scriptAddedHandlerInvoke(this, HRESULT errorCode, LPCWSTR id): id
+// принадлежит WebView2, освобождать его не нужно.
+func scriptAddedHandlerInvoke(this, errorCode, id uintptr) uintptr {
+	if s := vkActiveSession.Load(); s != nil && s.scriptAdded != nil {
+		select {
+		case s.scriptAdded <- errorCode:
+		default:
+		}
+	}
+	return 0
+}
 
+func navStartingHandlerInvoke(this, sender uintptr, args *rawNavArgs) uintptr {
 	var uriP *uint16
 	syscall.SyscallN(args.vtbl.GetUri_, uintptr(unsafe.Pointer(args)), uintptr(unsafe.Pointer(&uriP)))
 	if uriP == nil {
 		return 0
 	}
-	defer windows.CoTaskMemFree(unsafe.Pointer(uriP))
 	uri := windows.UTF16PtrToString(uriP)
-	vkLogf("NavigationStarting: %s", uri)
-
-	if isVkLoggedIn(uri) {
-		vkLogf("Login detected on m.vk.com")
+	windows.CoTaskMemFree(unsafe.Pointer(uriP))
+	// В лог — без query/fragment: там бывают токены.
+	vkLogf("NavigationStarting: %s", vkURLForLog(uri))
+	if s := vkActiveSession.Load(); s != nil {
 		select {
-		case loginDoneCh <- struct{}{}:
+		case s.navs <- uri:
 		default:
 		}
 	}
-
 	return 0
 }

@@ -146,6 +146,26 @@ func selectionOnly(p ConnectParams) bool {
 	return p.CaptchaMode == "" && len(p.Hashes) == 0
 }
 
+// switchParams — параметры прошлого подключения на профиле name с текущими
+// настройками, которые окно читает при каждом подключении (консоль — тоже):
+// исключения доменов с диска и режим VK-авторизации, а не их снимок в
+// last_connect.json.
+func switchParams(base ConnectParams, name string) ConnectParams {
+	p := paramsForProfile(base, name)
+	if domains, err := core.LoadExcludeDomains(configDir()); err == nil {
+		p.ExcludeDomains = domains
+	}
+	return withCurrentVkAuthMode(p)
+}
+
+// withCurrentVkAuthMode — параметры с текущим режимом VK-авторизации из
+// настроек: сохранённые параметры (last_connect.json, упавшая сессия) могут
+// нести старый режим, а core.New записал бы его обратно в ядро.
+func withCurrentVkAuthMode(p ConnectParams) ConnectParams {
+	p.VkAuthMode = core.GetVkAuthMode()
+	return p
+}
+
 // SwitchTo останавливает текущую сессию (если есть) и подключается к
 // профилю name с параметрами прошлого подключения. name == "" — к
 // последнему профилю.
@@ -157,12 +177,7 @@ func (o *Orchestrator) SwitchTo(name string) error {
 	if name == "" {
 		name = base.Profile
 	}
-	p := paramsForProfile(base, name)
-	// Исключения по доменам — текущий список с диска, а не снимок прошлого
-	// подключения: окно читает их при каждом подключении, консоль — тоже.
-	if domains, err := core.LoadExcludeDomains(configDir()); err == nil {
-		p.ExcludeDomains = domains
-	}
+	p := switchParams(base, name)
 	if p.PeerAddr == "" {
 		if _, err := loadProfile(name); err != nil {
 			return fmt.Errorf("нет профиля %q", name)

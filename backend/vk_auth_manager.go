@@ -9,22 +9,35 @@ import (
 	"github.com/lxn/win"
 )
 
-// VkAuthManager управляет VK OAuth токеном.
+// VkAuthManager — общее состояние окна VK для привязок UI.
 type VkAuthManager struct {
-	ctx      context.Context
-	mu       sync.Mutex
-	token    string
-	joinHash string
-	windowHWND win.HWND // HWND WebView2 окна (для CancelVkOAuth)
+	mu         sync.Mutex
+	ctx        context.Context // контекст Wails для событий в UI
+	token      string
+	windowHWND win.HWND // открытое окно VK (для CancelVkOAuth)
 }
 
 var vkAuth = &VkAuthManager{}
 
-// setWindowHWND сохраняет HWND окна для CancelVkOAuth.
-func (a *App) setOAuthWindowHWND(hwnd win.HWND) {
-	vkAuth.mu.Lock()
-	defer vkAuth.mu.Unlock()
-	vkAuth.windowHWND = hwnd
+func (m *VkAuthManager) setAppCtx(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	m.mu.Lock()
+	m.ctx = ctx
+	m.mu.Unlock()
+}
+
+func (m *VkAuthManager) appCtx() context.Context {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ctx
+}
+
+func (m *VkAuthManager) setWindowHWND(hwnd win.HWND) {
+	m.mu.Lock()
+	m.windowHWND = hwnd
+	m.mu.Unlock()
 }
 
 func (a *App) GetVkToken() string {
@@ -33,18 +46,16 @@ func (a *App) GetVkToken() string {
 	return vkAuth.token
 }
 
-// CancelVkOAuth закрывает окно WebView2 если оно открыто.
+// CancelVkOAuth закрывает окно VK, если оно открыто: ожидающий вход
+// завершится с отменой.
 func (a *App) CancelVkOAuth() {
 	vkAuth.mu.Lock()
 	hwnd := vkAuth.windowHWND
-	vkAuth.windowHWND = 0
+	vkAuth.token = ""
 	vkAuth.mu.Unlock()
 
 	if hwnd != 0 {
-		win.SendMessage(hwnd, win.WM_CLOSE, 0, 0)
+		win.PostMessage(hwnd, win.WM_CLOSE, 0, 0)
 	}
-	vkAuth.mu.Lock()
-	vkAuth.token = ""
-	vkAuth.mu.Unlock()
-	vkLogf("OAuth отменён")
+	vkLogf("Окно VK закрыто по запросу")
 }

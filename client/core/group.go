@@ -75,7 +75,7 @@ func WorkerGroup(
 		initialCredRetryWait,
 		initialCredCaptchaWait,
 		func(callCtx context.Context, hash string, streamID int) (string, string, []string, error) {
-			credsCtx, credsCancel := context.WithTimeout(callCtx, 120*time.Second)
+			credsCtx, credsCancel := context.WithTimeout(callCtx, credsFetchTimeout(120*time.Second))
 			defer credsCancel()
 			return GetCreds(credsCtx, hash, streamID)
 		},
@@ -112,9 +112,10 @@ func WorkerGroup(
 		lastCredRefresh.Store(now)
 
 		getStreamCache(credStreamID).invalidate(credStreamID)
-		// Hard timeout 35s — иначе зависший auth endpoint блокирует ретраи навсегда.
+		// Hard timeout 35s — иначе зависший auth endpoint блокирует ретраи навсегда
+		// (в режиме аккаунта — время на вход в окне VK).
 		// От ctx ядра — чтобы Stop не ждал завершения зависшего запроса.
-		refreshCtx, refreshCancel := context.WithTimeout(ctx, 35*time.Second)
+		refreshCtx, refreshCancel := context.WithTimeout(ctx, credsFetchTimeout(35*time.Second))
 		defer refreshCancel()
 		newCreds, refreshErr := refreshGroupCreds(
 			refreshCtx,
@@ -242,21 +243,8 @@ func WorkerGroup(
 
 					turnAllocAttrMissing := strings.Contains(errStrLower, "turn allocate") &&
 						strings.Contains(errStrLower, "attribute not found")
-					// pion отдаёт отказ в авторизации как
-					// "Allocate error response (error 401: Unauthorized)" — после
-					// сна / смены сети креды протухают именно так. Без этого
-					// паттерна креды не обновлялись никогда, и воркеры бесконечно
-					// ретраили с мёртвыми.
 					turnCredRefreshNeeded := turnAllocAttrMissing ||
-						strings.Contains(errStrLower, "error 401") ||
-						strings.Contains(errStrLower, "unauthorized") ||
-						strings.Contains(errStrLower, "turn allocate auth") ||
-						strings.Contains(errStrLower, "invalid credential") ||
-						strings.Contains(errStrLower, "stale nonce") ||
-						strings.Contains(errStrLower, "allocation mismatch") ||
-						strings.Contains(errStrLower, "error 508") ||
-						strings.Contains(errStrLower, "turn квота") ||
-						strings.Contains(errStrLower, "quota")
+						turnErrorNeedsCredRefresh(errStrLower, GetVkAuthMode() == "account")
 
 					if strings.Contains(errStrLower, "rate limit") ||
 						strings.Contains(errStrLower, "flood control") ||
@@ -329,6 +317,46 @@ func WorkerGroup(
 
 type credsFetchFunc func(ctx context.Context, hash string, streamID int) (string, string, []string, error)
 
+// credsFetchTimeout — предел одного получения кредов. В режиме аккаунта VK
+// получение может ждать входа пользователя в окне, поэтому дольше.
+func credsFetchTimeout(base time.Duration) time.Duration {
+	if GetVkAuthMode() == "account" && vkAccountAuthTimeout > base {
+		return vkAccountAuthTimeout
+	}
+	return base
+}
+
+// isTurnQuotaError — TURN отказал по квоте аллокаций (486/508).
+func isTurnQuotaError(errStrLower string) bool {
+	return strings.Contains(errStrLower, "error 486") ||
+		strings.Contains(errStrLower, "error 508") ||
+		strings.Contains(errStrLower, "turn квота") ||
+		strings.Contains(errStrLower, "quota")
+}
+
+// turnErrorNeedsCredRefresh — ошибка TURN означает, что креды надо обновить.
+//
+// pion отдаёт отказ в авторизации как
+// "Allocate error response (error 401: Unauthorized)" — после сна / смены сети
+// креды протухают именно так. Без этого паттерна креды не обновлялись
+// никогда, и воркеры бесконечно ретраили с мёртвыми.
+//
+// Квота аллокаций у анонимных кредов лечится новыми кредами. У аккаунта VK
+// квота relay на сессию — свойство аккаунта: новые креды её не снимут, а
+// каждое обновление открывало бы окно VK. Там квота — повод подождать
+// (обычный backoff), а не обновлять действующие креды.
+func turnErrorNeedsCredRefresh(errStrLower string, accountMode bool) bool {
+	if strings.Contains(errStrLower, "error 401") ||
+		strings.Contains(errStrLower, "unauthorized") ||
+		strings.Contains(errStrLower, "turn allocate auth") ||
+		strings.Contains(errStrLower, "invalid credential") ||
+		strings.Contains(errStrLower, "stale nonce") ||
+		strings.Contains(errStrLower, "allocation mismatch") {
+		return true
+	}
+	return !accountMode && isTurnQuotaError(errStrLower)
+}
+
 func normalizeHashIndex(index, n int) int {
 	if n <= 0 {
 		return 0
@@ -383,6 +411,21 @@ func acquireInitialCreds(
 			return nil, activeIdx, false
 		}
 
+		if _, disabled := asAnonCallsDisabledError(err); disabled {
+			// Запрет анонимных звонков действует на все хеши: повторы и
+			// автопереподключение бессмысленны, нужен режим «Аккаунт».
+			log.Printf("[ГРУППА #%d] Ошибка кредов: VK отключил анонимные звонки (%v) — включите режим «Аккаунт» в настройках VK Авторизации", groupID, err)
+			emitEvent(Event{Type: EventEvent, Name: "vk_fatal", Data: anonCallsDisabledMessage})
+			return nil, activeIdx, false
+		}
+
+		if errors.Is(err, ErrVkAccountAuthCancelled) {
+			// Пользователь закрыл окно входа — не открываем его снова.
+			log.Printf("[ГРУППА #%d] Ошибка кредов: вход в аккаунт VK отменён", groupID)
+			emitEvent(Event{Type: EventEvent, Name: "vk_fatal", Data: vkAccountAuthCancelledMessage})
+			return nil, activeIdx, false
+		}
+
 		if _, isDead := asCallUnavailableError(err); isDead {
 			// fetchCredsWithHashFailover возвращает CallUnavailableError,
 			// только когда мёртвы все хеши пула: VK ответил окончательно,
@@ -417,6 +460,12 @@ func acquireInitialCreds(
 		}
 	}
 }
+
+// Причины vk_fatal для пользователя.
+const (
+	anonCallsDisabledMessage      = "VK отключил анонимные звонки — включите режим «Аккаунт» в разделе «VK Авторизация» в настройках"
+	vkAccountAuthCancelledMessage = "Вход в аккаунт VK отменён"
+)
 
 // hashLabel — безопасная подпись хеша для пользователя: максимум 8 рун,
 // короткие строки также маскируются (половина рун + многоточие), без разрыва UTF-8.
@@ -487,6 +536,9 @@ func fetchCredsWithHashFailover(
 			return &Credentials{User: u, Pass: p, TurnURLs: urls, CacheStreamID: streamID}, idx, nil
 		}
 		lastErr = err
+		// Перебираем хеши только при мёртвом звонке. Запрет анонимных звонков
+		// (AnonCallsDisabledError) и отмена входа — не про конкретный хеш:
+		// возвращаем сразу.
 		if _, isDead := asCallUnavailableError(err); !isDead || len(hashes) <= 1 || tried == len(hashes)-1 {
 			return nil, idx, err
 		}

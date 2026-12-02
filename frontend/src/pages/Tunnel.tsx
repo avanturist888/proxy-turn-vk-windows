@@ -28,8 +28,8 @@ import { tunnelStore } from '../lib/stores/tunnelStore';
 import { toastStore } from '../lib/stores/toastStore';
 import { wdttLinkStore } from '../lib/utils/wdttLink';
 import { stripVkUrl } from '../lib/utils/qwdttParser';
-import { ListProfilesMap, GetLastSelectedProfile, TakeConnectRequest, SaveProfile, Connect as WailsConnect, Disconnect as WailsDisconnect, ForceDisconnect, GetVkAuthMode, VkLogin as BackendVkLogin, VkCallJoin, GetExcludeDomains, ListSubscriptions, UpdateSubscription, DeleteSubscription, OpenSubscriptionFolder, GetSubscriptionProfiles } from '../../wailsjs/go/backend/App';
-import { EventsOn, EventsOff } from '../../wailsjs/runtime/runtime';
+import { ListProfilesMap, GetLastSelectedProfile, TakeConnectRequest, SaveProfile, Connect as WailsConnect, Disconnect as WailsDisconnect, ForceDisconnect, GetVkAuthMode, GetExcludeDomains, ListSubscriptions, UpdateSubscription, DeleteSubscription, OpenSubscriptionFolder, GetSubscriptionProfiles } from '../../wailsjs/go/backend/App';
+import { EventsOn } from '../../wailsjs/runtime/runtime';
 import type { Server, TunnelState, AppSettings, Subscription } from '../lib/types';
 import type { backend } from '../../wailsjs/go/models';
 import { resolveDnsUpstream } from '../lib/types';
@@ -176,7 +176,6 @@ export default function Tunnel() {
   const [subscriptions, setSubscriptions] = useState<Subscription[]>([]);
   const [editServer, setEditServer] = useState<Server | null>(null);
   const [reconnectAt, setReconnectAt] = useState(0);
-  const [vkAuthMode, setVkAuthMode] = useState<'anonymous' | 'account'>('anonymous');
   const loadSubscriptions = async () => {
     try {
       const subs = await ListSubscriptions();
@@ -187,9 +186,6 @@ export default function Tunnel() {
   };
 
   useEffect(() => {
-    GetVkAuthMode().then(mode => {
-      setVkAuthMode(mode as 'anonymous' | 'account');
-    }).catch(() => {});
     loadSubscriptions();
   }, []);
 
@@ -252,43 +248,13 @@ export default function Tunnel() {
     tunnelStore.set('connecting');
     const dnsUpstream = resolveDnsUpstream(s);
     try {
-      if (vkAuthMode === 'account') {
-        toastStore.show('Вход в VK...', 15000);
-        await new Promise<void>((resolve, reject) => {
-          const loginTimeout = setTimeout(() => {
-            EventsOff('vk_login_done');
-            reject(new Error('Таймаут входа в VK'));
-          }, 60000);
-          BackendVkLogin().catch(err => {
-            clearTimeout(loginTimeout);
-            EventsOff('vk_login_done');
-            reject(err);
-          });
-          EventsOn('vk_login_done', (result: string) => {
-            clearTimeout(loginTimeout);
-            EventsOff('vk_login_done');
-            if (result) resolve();
-            else reject(new Error('Вход в VK не завершён'));
-          });
-        });
-        toastStore.show('Получаю TURN креды VK...', 15000);
-        await new Promise<void>((resolve, reject) => {
-          const timeout = setTimeout(() => {
-            EventsOff('vk_turn_creds');
-            reject(new Error('Таймаут получения TURN кредов'));
-          }, 30000);
-          VkCallJoin(filled[0]).catch(err => {
-            clearTimeout(timeout);
-            EventsOff('vk_turn_creds');
-            reject(err);
-          });
-          EventsOn('vk_turn_creds', (payload: string) => {
-            clearTimeout(timeout);
-            EventsOff('vk_turn_creds');
-            if (payload) resolve();
-            else reject(new Error('Не удалось получить TURN креды'));
-          });
-        });
+      // Режим VK — текущая настройка (её меняют в «Настройках»). Вход в
+      // аккаунт и TURN-креды бэкенд получает сам, окно VK — только если нужен вход.
+      let vkAuthMode: string | undefined;
+      try {
+        vkAuthMode = await GetVkAuthMode();
+      } catch {
+        vkAuthMode = undefined; // пусто — бэкенд возьмёт свою текущую настройку
       }
       // Загружаем список доменных исключений для текущей сессии.
       // Список хранится на бэкенде в файле, грузим при каждом подключении
@@ -304,7 +270,7 @@ export default function Tunnel() {
       const params: backend.ConnectParams = {
         profile: cur.name,
         captchaMode: 'auto',
-        vkAuthMode: vkAuthMode,
+        vkAuthMode,
         workers: cur.power || 9,
         fingerprint: s.fingerprint,
         mtu: s.mtu || 1280,

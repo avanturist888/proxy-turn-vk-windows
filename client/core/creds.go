@@ -100,7 +100,65 @@ func asCallUnavailableError(err error) (*CallUnavailableError, bool) {
 	return nil, false
 }
 
-func fatalCallError(resp map[string]interface{}) *CallUnavailableError {
+// AnonCallsDisabledError — VK запретил анонимный вход в звонки (960/9005,
+// «anonymous calls are disabled»). Это ограничение VK для всех ссылок сразу,
+// а не мёртвый хеш: перебор хешей и client_id не поможет, нужен вход
+// через аккаунт VK.
+type AnonCallsDisabledError struct {
+	Code    int
+	Message string
+}
+
+func (e *AnonCallsDisabledError) Error() string {
+	if e == nil {
+		return "VK anonymous calls are disabled"
+	}
+	if e.Message != "" {
+		return fmt.Sprintf("VK anonymous calls are disabled: %s (error_code=%d)", e.Message, e.Code)
+	}
+	return fmt.Sprintf("VK anonymous calls are disabled (error_code=%d)", e.Code)
+}
+
+func asAnonCallsDisabledError(err error) (*AnonCallsDisabledError, bool) {
+	var anonErr *AnonCallsDisabledError
+	if errors.As(err, &anonErr) {
+		return anonErr, true
+	}
+	return nil, false
+}
+
+// isAnonCallsDisabled распознаёт запрет анонимных звонков по коду или тексту.
+func isAnonCallsDisabled(code int, msg string) bool {
+	if code == 960 || code == 9005 {
+		return true
+	}
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "anonymous calls are disabled") ||
+		strings.Contains(lower, "call requires auth")
+}
+
+// anonDisabledCallError возвращает *AnonCallsDisabledError, если в ответе VK
+// запрет анонимных звонков, иначе nil.
+func anonDisabledCallError(resp map[string]interface{}) error {
+	errObj, ok := resp["error"].(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	code := vkErrorCode(errObj["error_code"])
+	msg, _ := errObj["error_msg"].(string)
+	if !isAnonCallsDisabled(code, msg) {
+		return nil
+	}
+	return &AnonCallsDisabledError{Code: code, Message: msg}
+}
+
+// fatalCallError — неповторяемая ошибка звонка из ответа VK: запрет анонимных
+// звонков (*AnonCallsDisabledError) или мёртвый звонок (*CallUnavailableError,
+// 951/954/9xxx). nil — ошибки звонка нет.
+func fatalCallError(resp map[string]interface{}) error {
+	if anonErr := anonDisabledCallError(resp); anonErr != nil {
+		return anonErr
+	}
 	errObj, ok := resp["error"].(map[string]interface{})
 	if !ok {
 		return nil
@@ -114,6 +172,25 @@ func fatalCallError(resp map[string]interface{}) *CallUnavailableError {
 	}
 	msg, _ := errObj["error_msg"].(string)
 	return &CallUnavailableError{Code: code, Message: msg}
+}
+
+// parseLegacyAnonToken — access_token из ответа шага 1 legacy-цепочки
+// (login.vk.ru get_anonym_token). Ошибку звонка (960/9005, 951/954/9xxx)
+// возвращаем как есть, а не как «нет токена»: иначе запрет анонимных звонков
+// или мёртвая ссылка ушли бы в бесполезные повторы.
+func parseLegacyAnonToken(resp map[string]interface{}) (string, error) {
+	if callErr := fatalCallError(resp); callErr != nil {
+		return "", callErr
+	}
+	dataMap, ok := resp["data"].(map[string]interface{})
+	if !ok {
+		return "", fmt.Errorf("unexpected anon token response: %v", resp)
+	}
+	token, ok := dataMap["access_token"].(string)
+	if !ok || token == "" {
+		return "", fmt.Errorf("missing access_token in response: %v", resp)
+	}
+	return token, nil
 }
 
 func vkErrorCode(raw interface{}) int {
@@ -170,6 +247,13 @@ type TurnCredentials struct {
 	ServerAddrs []string
 	ExpiresAt   time.Time
 	Link        string
+	Mode        string // режим VK-авторизации, которым получены креды
+}
+
+// usableFor — креды из кэша годятся для ссылки link в режиме mode: креды
+// другого режима (аноним ↔ аккаунт) после переключения не переиспользуем.
+func (c *TurnCredentials) usableFor(link, mode string) bool {
+	return c.Link == link && c.Mode == mode && time.Now().Before(c.ExpiresAt) && len(c.ServerAddrs) > 0
 }
 
 type StreamCredentialsCache struct {
@@ -297,8 +381,9 @@ func getVkCredsCached(ctx context.Context, link string, streamID int) (string, s
 	cache := getStreamCache(streamID)
 	cacheID := getCacheID(streamID)
 
+	mode := GetVkAuthMode()
 	cache.mutex.RLock()
-	if cache.creds.Link == link && time.Now().Before(cache.creds.ExpiresAt) && len(cache.creds.ServerAddrs) > 0 {
+	if cache.creds.usableFor(link, mode) {
 		expires := time.Until(cache.creds.ExpiresAt)
 		u, p := cache.creds.Username, cache.creds.Password
 		addr := cache.creds.ServerAddrs[streamID%len(cache.creds.ServerAddrs)]
@@ -312,12 +397,14 @@ func getVkCredsCached(ctx context.Context, link string, streamID int) (string, s
 	cache.mutex.Lock()
 	defer cache.mutex.Unlock()
 
-	// Double-check inside lock
-	if cache.creds.Link == link && time.Now().Before(cache.creds.ExpiresAt) && len(cache.creds.ServerAddrs) > 0 {
+	// Перечитываем режим под блокировкой и передаём именно его в fetch:
+	// так смена режима во время ожидания не смешает метку кэша и способ запроса.
+	mode = GetVkAuthMode()
+	if cache.creds.usableFor(link, mode) {
 		return cache.creds.Username, cache.creds.Password, cloneStringSlice(cache.creds.ServerAddrs), nil
 	}
 
-	user, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID)
+	user, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID, mode)
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -328,6 +415,7 @@ func getVkCredsCached(ctx context.Context, link string, streamID int) (string, s
 		ServerAddrs: addrs,
 		ExpiresAt:   time.Now().Add(credentialLifetime - cacheSafetyMargin),
 		Link:        link,
+		Mode:        mode,
 	}
 	return user, pass, cloneStringSlice(addrs), nil
 }
@@ -339,7 +427,7 @@ var (
 	globalLastVkFetchTime time.Time
 )
 
-func fetchVkCredsSerialized(ctx context.Context, link string, streamID int) (string, string, []string, error) {
+func fetchVkCredsSerialized(ctx context.Context, link string, streamID int, mode string) (string, string, []string, error) {
 	vkRequestMu.Lock()
 	defer vkRequestMu.Unlock()
 
@@ -361,13 +449,23 @@ func fetchVkCredsSerialized(ctx context.Context, link string, streamID int) (str
 		globalLastVkFetchTime = time.Now()
 	}()
 
-	return fetchVkCreds(ctx, link, streamID)
+	return fetchVkCredsForMode(ctx, link, streamID, mode)
 }
 
 // ─── Main credential fetcher (rotates through stable credential sets) ───
 
+// Пути получения кредов; переменные — чтобы тесты подменяли их без сети.
+var (
+	vkCallsCredsFetch = getVKCredsViaVKCallsPath
+	legacyTokenChain  = getTokenChain
+)
+
 func fetchVkCreds(ctx context.Context, link string, streamID int) (string, string, []string, error) {
-	if GetVkAuthMode() == "account" {
+	return fetchVkCredsForMode(ctx, link, streamID, GetVkAuthMode())
+}
+
+func fetchVkCredsForMode(ctx context.Context, link string, streamID int, mode string) (string, string, []string, error) {
+	if mode == "account" {
 		return fetchAccountVkCreds(ctx, link, streamID)
 	}
 
@@ -376,11 +474,16 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (string, strin
 	}
 
 	// Try VKCalls path first (api.vk.me, usually no captcha) unless legacy mode forced.
-	if GetVkAuthMode() != "legacy" {
-		if user, pass, addrs, err := getVKCredsViaVKCallsPath(ctx, link, streamID); err == nil {
+	if mode != "legacy" {
+		if user, pass, addrs, err := vkCallsCredsFetch(ctx, link, streamID); err == nil {
 			log.Printf("[STREAM %d] [VK Auth] Success via VKCalls path", streamID)
 			return user, pass, addrs, nil
 		} else {
+			if anonErr, ok := asAnonCallsDisabledError(err); ok {
+				// Запрет анонимных звонков касается и legacy-пути — не падаем в него.
+				log.Printf("[STREAM %d] [VK Auth] VKCalls path: VK disabled anonymous calls: %v", streamID, anonErr)
+				return "", "", nil, anonErr
+			}
 			if callErr, ok := asCallUnavailableError(err); ok {
 				log.Printf("[STREAM %d] [VK Auth] VKCalls path returned non-retryable call error: %v", streamID, callErr)
 				return "", "", nil, callErr
@@ -398,7 +501,7 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (string, strin
 		creds := vkCredentialsList[attempt%len(vkCredentialsList)]
 		log.Printf("[STREAM %d] [VK Auth] Trying credentials: client_id=%s (attempt %d/%d)", streamID, creds.ClientID, attempt+1, vkCredentialAttemptLimit)
 
-		user, pass, addrs, err := getTokenChain(ctx, link, streamID, creds, jar)
+		user, pass, addrs, err := legacyTokenChain(ctx, link, streamID, creds, jar)
 
 		if err == nil {
 			log.Printf("[STREAM %d] [VK Auth] Success with client_id=%s", streamID, creds.ClientID)
@@ -408,6 +511,9 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (string, strin
 		lastErr = err
 		log.Printf("[STREAM %d] [VK Auth] Failed with client_id=%s: %v", streamID, creds.ClientID, err)
 
+		if anonErr, ok := asAnonCallsDisabledError(err); ok {
+			return "", "", nil, anonErr
+		}
 		if callErr, ok := asCallUnavailableError(err); ok {
 			return "", "", nil, callErr
 		}
@@ -504,13 +610,9 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 	if err != nil {
 		return "", "", nil, err
 	}
-	dataMap, ok := resp["data"].(map[string]interface{})
-	if !ok {
-		return "", "", nil, fmt.Errorf("unexpected anon token response: %v", resp)
-	}
-	token1, ok := dataMap["access_token"].(string)
-	if !ok {
-		return "", "", nil, fmt.Errorf("missing access_token in response: %v", resp)
+	token1, err := parseLegacyAnonToken(resp)
+	if err != nil {
+		return "", "", nil, err
 	}
 
 	vkDelayRandom(100, 150)
@@ -607,6 +709,9 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 	if err != nil {
 		return "", "", nil, err
 	}
+	if callErr := fatalCallError(resp); callErr != nil {
+		return "", "", nil, callErr
+	}
 
 	tsRaw, ok := resp["turn_server"].(map[string]interface{})
 	if !ok {
@@ -636,9 +741,9 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 		if !ok {
 			continue
 		}
-		clean := strings.Split(urlStr, "?")[0]
-		address := strings.TrimPrefix(strings.TrimPrefix(clean, "turn:"), "turns:")
-		addresses = append(addresses, address)
+		if address := normalizeTurnAddr(urlStr); address != "" {
+			addresses = append(addresses, address)
+		}
 	}
 
 	if len(addresses) == 0 {

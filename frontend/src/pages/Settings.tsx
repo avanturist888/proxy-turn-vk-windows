@@ -6,7 +6,8 @@ import { themeStore } from '../lib/stores/themeStore';
 import { toastStore } from '../lib/stores/toastStore';
 import type { AppSettings } from '../lib/types';
 import { DNS_PRESETS, FINGERPRINT_OPTIONS } from '../lib/types';
-import { SetTrayEnabled, SetAutoStart, GetAutoStart, SetCloseActionPreference, SetVkAuthMode, GetVkAuthMode } from '../../wailsjs/go/backend/App';
+import { SetTrayEnabled, SetAutoStart, GetAutoStart, SetCloseActionPreference, SetVkAuthMode, GetVkAuthMode, VkLogin } from '../../wailsjs/go/backend/App';
+import { EventsOn } from '../../wailsjs/runtime/runtime';
 
 function extractHashInput(raw: string): string {
   const v = raw.trim();
@@ -28,6 +29,7 @@ export default function Settings() {
   const [dnsCustomRaw, setDnsCustomRaw] = useState(settings.dnsCustom || '');
   const [wgIface, setWgIface] = useState(settings.wgInterface || 'WDTT');
   const [vkAuthMode, setVkAuthMode] = useState<'anonymous' | 'account'>('anonymous');
+  const [vkLoginBusy, setVkLoginBusy] = useState(false);
 
   useEffect(() => tunnelStore.subscribe(setTunnelState), []);
   useEffect(() => themeStore.subscribe(setTheme), []);
@@ -36,6 +38,25 @@ export default function Settings() {
       setVkAuthMode(mode as 'anonymous' | 'account');
     }).catch(() => {});
   }, []);
+
+  // Необязательный вход заранее: при подключении в режиме «Аккаунт» окно VK
+  // и так откроется само, если вход нужен.
+  const vkSignIn = () => {
+    if (vkLoginBusy) return;
+    setVkLoginBusy(true);
+    const off = EventsOn('vk_login_done', (result: unknown) => {
+      off();
+      setVkLoginBusy(false);
+      toastStore.show(result ? 'Вход в VK выполнен' : 'Вход в VK не завершён', 3000);
+    });
+    VkLogin().then(() => {
+      toastStore.show('Войдите в VK в открывшемся окне', 3000);
+    }).catch(() => {
+      off();
+      setVkLoginBusy(false);
+      toastStore.show('Не удалось открыть окно VK', 3000);
+    });
+  };
 
   const mtuValid = (() => {
     const n = Number(mtuRaw);
@@ -360,6 +381,17 @@ export default function Settings() {
               >Аккаунт</button>
             </div>
           </div>
+          {vkAuthMode === 'account' && (
+            <div className="sp-row">
+              <span className="sp-label">
+                <span className="sp-label-main">Вход в аккаунт VK</span>
+                <span className="sp-label-sub">необязательно: при подключении окно VK откроется само, если нужен вход</span>
+              </span>
+              <button className="sp-seg-btn" disabled={vkLoginBusy} onClick={vkSignIn}>
+                {vkLoginBusy ? 'Окно VK открыто…' : 'Войти в VK'}
+              </button>
+            </div>
+          )}
         </div>
 
         {/* VK Hashes */}

@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"net/url"
-	"strings"
 
 	fhttp "github.com/bogdanfinn/fhttp"
 	tlsclient "github.com/bogdanfinn/tls-client"
@@ -178,6 +177,9 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 	if err != nil {
 		return "", "", nil, err
 	}
+	if apiErr := vkCallsCheckAPIError(resp1); apiErr != nil {
+		return "", "", nil, newVKCallsFailure(step1, vkCallsAPIErrorKind(apiErr), apiErr)
+	}
 	anonymToken, err := extractVKCallsStr(resp1, "response", "token")
 	if err != nil {
 		return "", "", nil, newVKCallsFailure(step1, vkCallsFailureParse, fmt.Errorf("parse token: %w (resp: %s)", err, truncateVKCallsResp(resp1)))
@@ -331,8 +333,10 @@ func parseVKCallsTURNAddresses(resp map[string]interface{}) []string {
 		if !ok {
 			continue
 		}
-		clean := strings.Split(s, "?")[0]
-		addr := strings.TrimPrefix(strings.TrimPrefix(clean, "turn:"), "turns:")
+		addr := normalizeTurnAddr(s)
+		if addr == "" {
+			continue
+		}
 		log.Printf("[VKCalls] turn url: %s", addr)
 		addrs = append(addrs, addr)
 	}
@@ -344,31 +348,30 @@ func vkCallsCheckAPIError(resp map[string]interface{}) error {
 	if !ok {
 		return nil
 	}
-	code, _ := errObj["error_code"].(float64)
+	// error_code бывает и числом, и строкой ("9005").
+	code := vkErrorCode(errObj["error_code"])
 	msg, _ := errObj["error_msg"].(string)
 	if code == 0 && msg == "" {
 		return nil
 	}
-	if int(code) == 14 {
+	if code == 14 {
 		return parseVkCaptchaError(errObj)
 	}
-	// Non-retryable VK call errors: propagate as CallUnavailableError.
-	switch {
-	case int(code) == 951, int(code) == 954:
-	case int(code) >= 9000 && int(code) <= 9999:
-	default:
-		return &vkCallsVKAPIError{Code: int(code), Message: msg}
+	// 960/9005 и мёртвый звонок (951/954/9xxx) — общая классификация с
+	// legacy-путём (fatalCallError): 960/9005 проверяется до диапазона 9xxx.
+	if callErr := fatalCallError(resp); callErr != nil {
+		return callErr
 	}
-	return &CallUnavailableError{Code: int(code), Message: msg}
+	return &vkCallsVKAPIError{Code: code, Message: msg}
 }
 
 func vkCallsCheckOKError(resp map[string]interface{}) error {
-	code, ok := resp["error_code"].(float64)
-	if !ok || code == 0 {
+	code := vkErrorCode(resp["error_code"])
+	if code == 0 {
 		return nil
 	}
 	msg, _ := resp["error_msg"].(string)
-	return &vkCallsOKAPIError{Code: int(code), Message: msg}
+	return &vkCallsOKAPIError{Code: code, Message: msg}
 }
 
 func truncateVKCallsLog(s string, n int) string {
