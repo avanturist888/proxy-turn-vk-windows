@@ -76,6 +76,10 @@ func normalizeTurnAddr(raw string) string {
 	return s
 }
 
+// NormalizeTurnAddrs — TURN-адреса вида host:port из ответа VK (turn:/turns:,
+// без query); адреса без хоста или с неверным портом отбрасываются.
+func NormalizeTurnAddrs(urls []string) []string { return normalizeTurnAddrs(urls) }
+
 func normalizeTurnAddrs(urls []string) []string {
 	out := make([]string, 0, len(urls))
 	for _, u := range urls {
@@ -211,7 +215,7 @@ func HandleTurnCredsPayload(line string) {
 	InjectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
 	drainTurnCredsResult()
 	TurnCredsResultChan <- payload
-	log.Printf("[VK Auth] Account TURN creds received for link %s... (urls=%d)", shortLink(link), len(payload.URLs))
+	log.Printf("[VK Auth] Account TURN creds received for link %s (urls=%d)", shortLink(link), len(payload.URLs))
 }
 
 func requestAccountTurnCreds(ctx context.Context, link string, streamID int) (string, string, []string, error) {
@@ -224,7 +228,7 @@ func requestAccountTurnCreds(ctx context.Context, link string, streamID int) (st
 	defer cancel()
 
 	if handler := GetVkAccountCredsHandler(); handler != nil {
-		log.Printf("[STREAM %d] [VK Auth] Requesting account TURN creds (link=%s...)", streamID, shortLink(link))
+		log.Printf("[STREAM %d] [VK Auth] Requesting account TURN creds (link=%s)", streamID, shortLink(link))
 		u, p, urls, err := handler(waitCtx, link)
 		if err != nil {
 			if ctx.Err() == nil && waitCtx.Err() != nil && !errors.Is(err, ErrVkAccountAuthCancelled) {
@@ -245,7 +249,7 @@ func requestAccountTurnCreds(ctx context.Context, link string, streamID int) (st
 	// решатель по строке VK_AUTH_REQUIRED присылает TURN_CREDS.
 	drainTurnCredsResult()
 	log.Printf("[STREAM %d] [VK Auth] VK_AUTH_REQUIRED|%s", streamID, link)
-	log.Printf("[STREAM %d] [VK Auth] Waiting for account TURN creds (link=%s...)", streamID, shortLink(link))
+	log.Printf("[STREAM %d] [VK Auth] Waiting for account TURN creds (link=%s)", streamID, shortLink(link))
 
 	select {
 	case payload := <-TurnCredsResultChan:
@@ -263,10 +267,7 @@ func requestAccountTurnCreds(ctx context.Context, link string, streamID int) (st
 }
 
 func shortLink(link string) string {
-	if len(link) <= 8 {
-		return link
-	}
-	return link[:8]
+	return hashLogTag(link)
 }
 
 func fetchAccountVkCreds(ctx context.Context, link string, streamID int) (string, string, []string, error) {

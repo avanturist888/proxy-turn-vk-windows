@@ -216,11 +216,12 @@ type ProfileData struct {
 
 // ConnectParams — runtime параметры от UI.
 type ConnectParams struct {
-	Profile     string   `json:"profile"`
-	CaptchaMode string   `json:"captchaMode"`
-	VkAuthMode  string   `json:"vkAuthMode,omitempty"`
-	Workers     int      `json:"workers,omitempty"`
-	Fingerprint string   `json:"fingerprint,omitempty"`
+	Profile               string   `json:"profile"`
+	CaptchaMode           string   `json:"captchaMode"`
+	VkAuthMode            string   `json:"vkAuthMode,omitempty"`
+	Workers               int      `json:"workers,omitempty"`
+	AccountWorkersPerHash int      `json:"accountWorkersPerHash,omitempty"`
+	Fingerprint           string   `json:"fingerprint,omitempty"`
 	MTU         int      `json:"mtu,omitempty"`
 	Hashes      []string `json:"hashes,omitempty"`
 	ObfsMode    string   `json:"obfsMode,omitempty"`
@@ -771,21 +772,26 @@ func (o *Orchestrator) launch(p ConnectParams, isReconnect bool) (*coreSession, 
 	if p.VkAuthMode == "" {
 		p.VkAuthMode = core.GetVkAuthMode()
 	}
+	accountPerHash := p.AccountWorkersPerHash
+	if accountPerHash <= 0 {
+		accountPerHash = core.GetAccountWorkersPerHash()
+	}
 
 	cfg := core.Config{
-		PeerAddr:    prof.PeerAddr,
-		Password:    prof.Password,
-		Hashes:      hashes,
-		Listen:      prof.Listen,
-		TurnHost:    prof.TurnHost,
-		TurnPort:    prof.TurnPort,
-		DeviceID:    deviceID,
-		Fingerprint: fingerprint,
-		ClientIDs:   prof.ClientIDs,
-		Workers:     workers,
-		CaptchaMode: p.CaptchaMode,
-		VkAuthMode:  p.VkAuthMode,
-		WGConfigMTU: p.MTU,
+		PeerAddr:              prof.PeerAddr,
+		Password:              prof.Password,
+		Hashes:                hashes,
+		Listen:                prof.Listen,
+		TurnHost:              prof.TurnHost,
+		TurnPort:              prof.TurnPort,
+		DeviceID:              deviceID,
+		Fingerprint:           fingerprint,
+		ClientIDs:             prof.ClientIDs,
+		Workers:               workers,
+		AccountWorkersPerHash: accountPerHash,
+		CaptchaMode:           p.CaptchaMode,
+		VkAuthMode:            p.VkAuthMode,
+		WGConfigMTU:           p.MTU,
 
 		// Наши уникальные фичи
 		AutoWG:         autoWG,

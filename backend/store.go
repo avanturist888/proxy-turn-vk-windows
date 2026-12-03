@@ -15,12 +15,13 @@ import (
 
 // AppSettings — persisted application settings.
 type AppSettings struct {
-	AutoStart     bool   `json:"autoStart"`
-	ObfsMode      string `json:"obfsMode,omitempty"`
-	CaptchaMode   string `json:"captchaMode,omitempty"`
-	VkAuthMode    string `json:"vkAuthMode,omitempty"`
-	CloseAction   string `json:"closeAction,omitempty"`
-	UpdateChannel string `json:"updateChannel,omitempty"`
+	AutoStart             bool   `json:"autoStart"`
+	ObfsMode              string `json:"obfsMode,omitempty"`
+	CaptchaMode           string `json:"captchaMode,omitempty"`
+	VkAuthMode            string `json:"vkAuthMode,omitempty"`
+	AccountWorkersPerHash int    `json:"accountWorkersPerHash,omitempty"`
+	CloseAction           string `json:"closeAction,omitempty"`
+	UpdateChannel         string `json:"updateChannel,omitempty"`
 }
 
 // SubscriptionProfile — profile inside a subscription JSON.

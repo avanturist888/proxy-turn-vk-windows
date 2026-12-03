@@ -19,9 +19,10 @@ type Config struct {
 	Listen      string   // -listen, default "127.0.0.1:9000"
 	TurnHost    string   // -turn
 	TurnPort    string   // -port
-	DeviceID    string   // -device-id
-	Workers     int      // -n
-	CaptchaMode string   // -captcha-mode: auto/wv/rjs
+	DeviceID              string   // -device-id
+	Workers               int      // -n
+	AccountWorkersPerHash int      // потоков на ссылку в режиме аккаунта (0 = текущая настройка, по умолчанию 8, макс 10)
+	CaptchaMode           string   // -captcha-mode: auto/wv/rjs
 	VkAuthMode  string   // -vk-auth: anonymous/account
 	Fingerprint string   // -fingerprint: chrome/safari/...
 	ClientIDs   string   // -client-ids
@@ -181,35 +182,37 @@ func (c *Core) Start(ctx context.Context) (<-chan Event, error) {
 		return nil, fmt.Errorf("derive wrap key: %w", err)
 	}
 
-	maxWorkers := 108
-	n := c.cfg.Workers
-	if n > maxWorkers {
-		n = maxWorkers
+	const maxWorkers = 108
+	hashes := dedupeHashes(c.cfg.Hashes)
+	sessionMode := GetVkAuthMode()
+	if strings.TrimSpace(c.cfg.VkAuthMode) != "" {
+		sessionMode = normalizeVkAuthMode(c.cfg.VkAuthMode)
 	}
-	if GetVkAuthMode() == "account" {
-		const accountMaxWorkers = 4
-		if n > accountMaxWorkers {
-			log.Printf("[CORE] Аккаунт VK: TURN-квота ~%d relay на сессию, потоков %d -> %d", accountMaxWorkers, n, accountMaxWorkers)
-			n = accountMaxWorkers
-		}
-		if n < 1 {
-			n = 1
-		}
-	} else {
-		if n < workersPerGroup {
-			n = workersPerGroup
-		}
-		if n%workersPerGroup != 0 {
-			n = ((n / workersPerGroup) + 1) * workersPerGroup
-		}
+	account := sessionMode == "account"
+	perHash := c.cfg.AccountWorkersPerHash
+	if perHash <= 0 {
+		perHash = GetAccountWorkersPerHash()
+	}
+	n, groupSize := workerPlan(c.cfg.Workers, maxWorkers, perHash, len(hashes), account)
+	if account {
+		log.Printf("[CORE] Аккаунт VK: до %d потоков на ссылку × %d ссылок (запрошено %d, запущу %d)",
+			groupSize, len(hashes), c.cfg.Workers, n)
+	}
+
+	var accountQuota *accountHashQuota
+	if account {
+		accountQuota = newAccountHashQuota(groupSize)
 	}
 
 	tp := &TurnParams{
-		Host:     c.cfg.TurnHost,
-		Port:     c.cfg.TurnPort,
-		Hashes:   c.cfg.Hashes,
-		WrapKey:  wrapKey,
-		ObfsMode: c.cfg.ObfsMode,
+		Host:         c.cfg.TurnHost,
+		Port:         c.cfg.TurnPort,
+		Hashes:       hashes,
+		WrapKey:      wrapKey,
+		ObfsMode:     c.cfg.ObfsMode,
+		VkAuthMode:   sessionMode,
+		accountQuota: accountQuota,
+		cfgCoord:     &configCoordinator{},
 	}
 
 	// Слушаем с retry (5 попыток по 1с) на случай если старый процесс
@@ -248,10 +251,7 @@ func (c *Core) Start(ctx context.Context) (<-chan Event, error) {
 		log.Printf("[CORE] Fallback на динамический порт: %s (запрошено %s)", localConn.LocalAddr().String(), c.cfg.Listen)
 	}
 
-	numGroups := n / workersPerGroup
-	if numGroups == 0 && n > 0 {
-		numGroups = 1
-	}
+	numGroups := (n + groupSize - 1) / groupSize
 
 	wrapStatus := "OFF"
 	if len(wrapKey) == wrapKeyLen {
@@ -269,8 +269,8 @@ func (c *Core) Start(ctx context.Context) (<-chan Event, error) {
 	log.Println("[CORE] ═══════════════════════════════════════")
 	log.Printf("[CORE] VK Creds: %s", GetActiveClientIdsString())
 	log.Printf("[CORE] TLS: %s fingerprint", GetActiveFingerprint())
-	log.Printf("[CORE] Воркеров: %d (групп: %d, по %d)", n, numGroups, workersPerGroup)
-	log.Printf("[CORE] Хешей: %d", len(c.cfg.Hashes))
+	log.Printf("[CORE] Воркеров: %d (групп: %d, по %d)", n, numGroups, groupSize)
+	log.Printf("[CORE] Хешей: %d", len(hashes))
 	log.Printf("[CORE] Слушаю: %s | Пир: %s", c.cfg.Listen, c.cfg.PeerAddr)
 	log.Printf("[CORE] Протокол: UDP")
 	log.Printf("[CORE] WRAP: %s", wrapStatus)
@@ -279,7 +279,7 @@ func (c *Core) Start(ctx context.Context) (<-chan Event, error) {
 	}
 	log.Printf("[CORE] Device ID: %s", c.cfg.DeviceID)
 	log.Printf("[CORE] Captcha: %s", captchaStatus)
-	log.Printf("[CORE] VK Auth: %s", GetVkAuthMode())
+	log.Printf("[CORE] VK Auth: %s", sessionMode)
 	log.Printf("[CORE] Obfs: %s (PT=%d)", c.cfg.ObfsMode, map[string]uint8{"audio": 111, "video": 96}[c.cfg.ObfsMode])
 	if c.cfg.AutoWG {
 		log.Printf("[CORE] Windows WG: ON (iface=%s)", c.cfg.WGInterface)
@@ -383,7 +383,6 @@ func (c *Core) Start(ctx context.Context) (<-chan Event, error) {
 
 	remaining := n
 	for g := 0; g < numGroups; g++ {
-		isFirst := g == 0
 		var myWaitReady <-chan struct{}
 		var mySignalReady chan<- struct{}
 
@@ -396,8 +395,8 @@ func (c *Core) Start(ctx context.Context) (<-chan Event, error) {
 			prevWaitReady = ch
 		}
 
-		thisSize := workersPerGroup
-		if remaining < workersPerGroup {
+		thisSize := groupSize
+		if remaining < groupSize {
 			thisSize = remaining
 		}
 		remaining -= thisSize
@@ -408,18 +407,14 @@ func (c *Core) Start(ctx context.Context) (<-chan Event, error) {
 		}
 
 		gID := g + 1
-		var cc chan<- string
-		if isFirst {
-			cc = configCh
-		}
 
 		wg.Add(1)
-		go func(groupID int, isFirstGroup bool, configChan chan<- string, workerIds []int, startHashIndex int, waitR <-chan struct{}, sigR chan<- struct{}) {
+		go func(groupID int, workerIds []int, startHashIndex int, waitR <-chan struct{}, sigR chan<- struct{}) {
 			defer wg.Done()
 			WorkerGroup(ctx, groupID, startHashIndex, tp, peer, disp, localPort,
-				isFirstGroup, configChan, workerIds, &c.pauseFlag,
+				true, configCh, workerIds, &c.pauseFlag,
 				c.cfg.DeviceID, c.cfg.Password, stats, waitR, sigR)
-		}(gID, isFirst, cc, ids, g, myWaitReady, mySignalReady)
+		}(gID, ids, g, myWaitReady, mySignalReady)
 	}
 
 	go func() {

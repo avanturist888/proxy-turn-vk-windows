@@ -3,6 +3,7 @@ package backend
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net/url"
+	"strings"
 	"time"
 
 	fhttp "github.com/bogdanfinn/fhttp"
@@ -179,7 +181,7 @@ func fetchVkTurnCreds(token, link, deviceID string) (user, pass string, urls []s
 }
 
 func (a *App) FetchVkTurnCredentials(token, hash, deviceID string) error {
-	log.Printf("[VK Auth] Fetching TURN creds for hash %s...", shortHash(hash))
+	log.Printf("[VK Auth] Fetching TURN creds for call %s", shortHash(hash))
 	user, pass, urls, err := fetchVkTurnCreds(token, hash, deviceID)
 	if err != nil {
 		runtime.EventsEmit(a.ctx, "log", "ERROR", fmt.Sprintf("[VK Auth] %v", err))
@@ -200,11 +202,11 @@ func (a *App) FetchVkTurnCredentials(token, hash, deviceID string) error {
 	return nil
 }
 
+// shortHash возвращает короткий необратимый идентификатор ссылки для логов
+// (без байтов самого приглашения).
 func shortHash(h string) string {
-	if len(h) <= 8 {
-		return h
-	}
-	return h[:8]
+	sum := sha256.Sum256([]byte(strings.TrimSpace(h)))
+	return fmt.Sprintf("#%x", sum[:3])
 }
 
 func newVkHttpClient() (tlsclient.HttpClient, error) {

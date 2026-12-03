@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
@@ -18,8 +19,214 @@ const (
 	workersPerGroup = 9
 )
 
+// Режим аккаунта VK: у каждой ссылки звонка свои TURN-креды и своя квота VK —
+// 10 relay на ссылку, квоты разных ссылок независимы. По умолчанию 8: два relay
+// запаса, пока VK не отпустил соединения, брошенные при переподключении или
+// смене сети.
+const (
+	accountDefaultWorkersPerHash = 8
+	accountMaxWorkersPerHash     = 10
+)
+
+var (
+	accountWorkersPerHash atomic.Int32
+	// errAccountHashQuotaFull — все живые ссылки уже заняты другими группами до
+	// предела accountHashQuota (до 10 потоков на ссылку в режиме аккаунта).
+	errAccountHashQuotaFull = errors.New("account VK hash quota full")
+)
+
+// SetAccountWorkersPerHash задаёт число потоков на ссылку VK в режиме аккаунта
+// (1..10; <=0 сбрасывает к значению по умолчанию 8) и возвращает итоговое.
+func SetAccountWorkersPerHash(n int) int {
+	v := clampAccountPerHash(n)
+	accountWorkersPerHash.Store(int32(v))
+	return v
+}
+
+// GetAccountWorkersPerHash — текущее число потоков на ссылку VK в режиме аккаунта.
+func GetAccountWorkersPerHash() int {
+	return clampAccountPerHash(int(accountWorkersPerHash.Load()))
+}
+
+// clampAccountPerHash приводит «потоков на ссылку» к 1..10; 0 и меньше —
+// значение по умолчанию.
+func clampAccountPerHash(n int) int {
+	if n <= 0 {
+		return accountDefaultWorkersPerHash
+	}
+	if n > accountMaxWorkersPerHash {
+		return accountMaxWorkersPerHash
+	}
+	return n
+}
+
+func canonicalAccountHash(h string) string {
+	if n := normalizeVKJoinHash(h); n != "" {
+		return n
+	}
+	return strings.TrimSpace(h)
+}
+
+// dedupeHashes нормализует ссылки и убирает дубликаты, сохраняя порядок:
+// одинаковая ссылка, указанная дважды, не должна получать двойную квоту.
+func dedupeHashes(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, h := range raw {
+		key := canonicalAccountHash(h)
+		if key == "" {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+	return out
+}
+
+type hashClaim struct {
+	key     string
+	workers int
+}
+
+// accountHashQuota следит, чтобы суммарное число воркеров всех групп на одной
+// нормализованной ссылке VK не превышало limit (1..10) ни при старте, ни после
+// ротации при смерти соседней ссылки.
+type accountHashQuota struct {
+	mu      sync.Mutex
+	limit   int
+	byGroup map[int]hashClaim
+}
+
+func newAccountHashQuota(limit int) *accountHashQuota {
+	return &accountHashQuota{
+		limit:   clampAccountPerHash(limit),
+		byGroup: make(map[int]hashClaim),
+	}
+}
+
+func (q *accountHashQuota) tryAcquire(groupID int, rawHash string, workers int) bool {
+	if q == nil {
+		return true
+	}
+	key := canonicalAccountHash(rawHash)
+	if key == "" || workers <= 0 {
+		return false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	used := 0
+	for gid, claim := range q.byGroup {
+		if gid != groupID && claim.key == key {
+			used += claim.workers
+		}
+	}
+	if used+workers > q.limit {
+		return false
+	}
+	q.byGroup[groupID] = hashClaim{key: key, workers: workers}
+	return true
+}
+
+func (q *accountHashQuota) release(groupID int) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	delete(q.byGroup, groupID)
+	q.mu.Unlock()
+}
+
+func (q *accountHashQuota) releaseHash(groupID int, rawHash string) {
+	if q == nil {
+		return
+	}
+	key := canonicalAccountHash(rawHash)
+	q.mu.Lock()
+	if claim, ok := q.byGroup[groupID]; ok && claim.key == key {
+		delete(q.byGroup, groupID)
+	}
+	q.mu.Unlock()
+}
+
+func (q *accountHashQuota) usedFor(rawHash string) int {
+	if q == nil {
+		return 0
+	}
+	key := canonicalAccountHash(rawHash)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	total := 0
+	for _, claim := range q.byGroup {
+		if claim.key == key {
+			total += claim.workers
+		}
+	}
+	return total
+}
+
+// accountWorkerPlan — сколько потоков запускать в режиме аккаунта и по сколько
+// в группе. Группа = одна ссылка (WorkerGroup стартует с хеша по номеру
+// группы), поэтому групп не больше, чем ссылок, и квота ни одной ссылки не
+// превышается.
+func accountWorkerPlan(requested, perHash, hashCount int) (total, groupSize int) {
+	groupSize = clampAccountPerHash(perHash)
+	if hashCount < 1 {
+		hashCount = 1
+	}
+	total = requested
+	if max := groupSize * hashCount; total > max {
+		total = max
+	}
+	if total < 1 {
+		total = 1
+	}
+	return total, groupSize
+}
+
+// workerPlan — итоговое число потоков и размер группы для режима запуска.
+// Анонимный режим: кратно workersPerGroup (не меньше одной группы) с верхним
+// пределом maxTotal. Режим аккаунта: accountWorkerPlan с выбранным perHash
+// (0 = значение по умолчанию 8, максимум 10).
+func workerPlan(requested, maxTotal, perHash, hashCount int, account bool) (total, groupSize int) {
+	if requested > maxTotal {
+		requested = maxTotal
+	}
+	if account {
+		return accountWorkerPlan(requested, perHash, hashCount)
+	}
+	total = requested
+	if total < workersPerGroup {
+		total = workersPerGroup
+	}
+	if total%workersPerGroup != 0 {
+		total = ((total / workersPerGroup) + 1) * workersPerGroup
+	}
+	return total, workersPerGroup
+}
+
+type sessionRunnerFunc func(
+	ctx context.Context,
+	tp *TurnParams,
+	peer *net.UDPAddr,
+	d *Dispatcher,
+	localPort string,
+	getConfig bool,
+	configCh chan<- string,
+	workerID int,
+	creds *Credentials,
+	deviceID, password string,
+	stats *Stats,
+	onConfigAttempt func(bool),
+) (bool, error)
+
 // WorkerGroup:
-// Запускает 9 потоков с одними кредами. Ротации нет — работает до смерти воркеров.
+// Запускает группу потоков с общими кредами. Ротации нет — работает до смерти воркеров.
 func WorkerGroup(
 	ctx context.Context,
 	groupID int,
@@ -37,24 +244,85 @@ func WorkerGroup(
 	waitReady <-chan struct{},
 	signalReady chan<- struct{},
 ) {
+	sessionMode := tp.VkAuthMode
+	if strings.TrimSpace(sessionMode) == "" {
+		sessionMode = GetVkAuthMode()
+	} else {
+		sessionMode = normalizeVkAuthMode(sessionMode)
+	}
+	fetchCreds := func(callCtx context.Context, hash string, streamID int) (string, string, []string, error) {
+		return GetCredsForMode(callCtx, hash, streamID, sessionMode)
+	}
+	workerGroupWithHooks(
+		ctx, groupID, hashIndex, tp, peer, d, localPort,
+		getConfig, configCh, workerIDs, pauseFlag,
+		deviceID, password, stats, waitReady, signalReady,
+		sessionMode, fetchCreds, RunSession, 500*time.Millisecond,
+	)
+}
+
+func workerGroupWithHooks(
+	ctx context.Context,
+	groupID int,
+	hashIndex int,
+	tp *TurnParams,
+	peer *net.UDPAddr,
+	d *Dispatcher,
+	localPort string,
+	getConfig bool,
+	configCh chan<- string,
+	workerIDs []int,
+	pauseFlag *int32,
+	deviceID, password string,
+	stats *Stats,
+	waitReady <-chan struct{},
+	signalReady chan<- struct{},
+	sessionMode string,
+	fetchCreds credsFetchFunc,
+	runSession sessionRunnerFunc,
+	staggerStep time.Duration,
+) {
+	groupCtx, cancelGroup := context.WithCancel(ctx)
+	defer cancelGroup()
+	accountMode := sessionMode == "account"
+
+	var signalReadyOnce sync.Once
+	closeSignalReady := func() {
+		if signalReady != nil {
+			signalReadyOnce.Do(func() { close(signalReady) })
+		}
+	}
+	defer func() {
+		if tp.accountQuota != nil {
+			tp.accountQuota.release(groupID)
+		}
+		if ctx.Err() == nil {
+			closeSignalReady()
+		}
+	}()
+
 	// Каскадный запуск: ждем свою очередь
 	if waitReady != nil {
 		log.Printf("[ГРУППА #%d] Ожидание сигнала от предыдущей группы...", groupID)
 		select {
 		case <-waitReady:
-		case <-ctx.Done():
+		case <-groupCtx.Done():
 			return
 		}
 	}
 
-	var configSent int32
+	cfgCoord := tp.cfgCoord
+	if cfgCoord == nil {
+		cfgCoord = &configCoordinator{}
+	}
 	if !getConfig {
-		configSent = 1
+		cfgCoord = &configCoordinator{}
+		cfgCoord.sent.Store(1)
 	}
 
 	// Doze-mode пауза
 	for atomic.LoadInt32(pauseFlag) != 0 {
-		if ctx.Err() != nil {
+		if groupCtx.Err() != nil {
 			return
 		}
 		time.Sleep(1 * time.Second)
@@ -66,18 +334,20 @@ func WorkerGroup(
 	)
 
 	credStreamID := groupID * 100
-	creds, activeHashIndex, ok := acquireInitialCreds(
-		ctx,
+	creds, activeHashIndex, ok := acquireInitialCredsWithQuota(
+		groupCtx,
 		groupID,
 		tp.Hashes,
 		hashIndex,
 		credStreamID,
 		initialCredRetryWait,
 		initialCredCaptchaWait,
+		tp.accountQuota,
+		len(workerIDs),
 		func(callCtx context.Context, hash string, streamID int) (string, string, []string, error) {
-			credsCtx, credsCancel := context.WithTimeout(callCtx, credsFetchTimeout(120*time.Second))
+			credsCtx, credsCancel := context.WithTimeout(callCtx, credsFetchTimeoutForMode(120*time.Second, sessionMode))
 			defer credsCancel()
-			return GetCreds(credsCtx, hash, streamID)
+			return fetchCreds(credsCtx, hash, streamID)
 		},
 	)
 	if !ok {
@@ -90,7 +360,6 @@ func WorkerGroup(
 	log.Printf("[ГРУППА #%d] Креды OK, TURN: %v, %d воркеров", groupID, creds.TurnURLs, len(workerIDs))
 	emitEvent(Event{Type: EventEvent, Name: "vk_creds_ok", Data: fmt.Sprintf("group=%d urls=%d", groupID, len(creds.TurnURLs))})
 
-	var configRequestInFlight int32
 	var wg sync.WaitGroup
 	var credsMu sync.RWMutex
 	var refreshMu sync.Mutex
@@ -99,6 +368,10 @@ func WorkerGroup(
 	refreshCreds := func(reason string) bool {
 		refreshMu.Lock()
 		defer refreshMu.Unlock()
+
+		if groupCtx.Err() != nil {
+			return false
+		}
 
 		// Троттлим попытки, а не только успехи: при мёртвой сети (после сна,
 		// смены Wi-Fi) обновление падает по таймауту, и раньше все 9 воркеров
@@ -114,21 +387,24 @@ func WorkerGroup(
 		getStreamCache(credStreamID).invalidate(credStreamID)
 		// Hard timeout 35s — иначе зависший auth endpoint блокирует ретраи навсегда
 		// (в режиме аккаунта — время на вход в окне VK).
-		// От ctx ядра — чтобы Stop не ждал завершения зависшего запроса.
-		refreshCtx, refreshCancel := context.WithTimeout(ctx, credsFetchTimeout(35*time.Second))
+		// От groupCtx — чтобы Stop или остановка лишней группы не ждали зависшего запроса.
+		refreshCtx, refreshCancel := context.WithTimeout(groupCtx, credsFetchTimeoutForMode(35*time.Second, sessionMode))
 		defer refreshCancel()
-		newCreds, refreshErr := refreshGroupCreds(
+		newCreds, refreshErr := refreshGroupCredsWithQuota(
 			refreshCtx,
 			tp.Hashes,
 			&activeHashIndex,
 			credStreamID,
 			reason,
+			tp.accountQuota,
+			groupID,
+			len(workerIDs),
 			func(hash string) {
-				if GetVkAuthMode() == "account" {
+				if accountMode {
 					InvalidateInjectedTurnCreds(hash)
 				}
 			},
-			GetCreds,
+			fetchCreds,
 			func(updated *Credentials) {
 				credsMu.Lock()
 				creds = updated
@@ -136,6 +412,11 @@ func WorkerGroup(
 			},
 		)
 		if refreshErr != nil {
+			if errors.Is(refreshErr, errAccountHashQuotaFull) {
+				log.Printf("[ГРУППА #%d] Ссылка VK недоступна, квота остальных ссылок заполнена — останавливаю лишнюю группу", groupID)
+				cancelGroup()
+				return false
+			}
 			log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
 			return false
 		}
@@ -143,8 +424,8 @@ func WorkerGroup(
 		// Новые креды могут прийти с другими TURN-серверами — их тоже нужно
 		// вывести из-под WG-маршрута, иначе трафик воркера зациклится в туннеле.
 		registerTurnExcludes(newCreds.TurnURLs)
-		log.Printf("[TURN] Креды обновлены после %s, хеш #%d/%d (%s), TURN urls=%d",
-			reason, activeHashIndex+1, len(tp.Hashes), hashLabel(tp.Hashes[activeHashIndex]), len(newCreds.TurnURLs))
+		log.Printf("[TURN] Креды обновлены после %s, хеш #%d/%d (ссылка %s), TURN urls=%d",
+			reason, activeHashIndex+1, len(tp.Hashes), hashLogTag(tp.Hashes[activeHashIndex]), len(newCreds.TurnURLs))
 		return true
 	}
 
@@ -153,11 +434,11 @@ func WorkerGroup(
 		go func() {
 			select {
 			case <-time.After(2000 * time.Millisecond):
-				if ctx.Err() == nil {
-					close(signalReady)
+				if groupCtx.Err() == nil {
+					closeSignalReady()
 					log.Printf("[ГРУППА #%d] Успешный старт! Передача эстафеты следующей группе...", groupID)
 				}
-			case <-ctx.Done():
+			case <-groupCtx.Done():
 			}
 		}()
 	}
@@ -166,7 +447,7 @@ func WorkerGroup(
 		wg.Add(1)
 
 		// Stagger: 500мс между воркерами
-		workerDelay := time.Duration(i) * 500 * time.Millisecond
+		workerDelay := time.Duration(i) * staggerStep
 
 		go func(wid int, delay time.Duration) {
 			defer wg.Done()
@@ -174,7 +455,7 @@ func WorkerGroup(
 			if delay > 0 {
 				select {
 				case <-time.After(delay):
-				case <-ctx.Done():
+				case <-groupCtx.Done():
 					return
 				}
 			}
@@ -184,13 +465,13 @@ func WorkerGroup(
 			deadRelayStreak := 0 // подряд таймаутов DTLS-хендшейка (см. deadRelayFastRetries)
 
 			for {
-				if ctx.Err() != nil {
+				if groupCtx.Err() != nil {
 					return
 				}
 
 				getConf := false
-				if shouldGetConfig && atomic.LoadInt32(&configSent) == 0 {
-					getConf = atomic.CompareAndSwapInt32(&configRequestInFlight, 0, 1)
+				if shouldGetConfig && cfgCoord.sent.Load() == 0 {
+					getConf = cfgCoord.inFlight.CompareAndSwap(0, 1)
 				}
 				var cc chan<- string
 				if getConf {
@@ -204,21 +485,29 @@ func WorkerGroup(
 
 				// Результат GETCONF приходит колбэком сразу после попытки, а не
 				// после смерти сессии — иначе неудачный запрос блокировал бы
-				// конфиг на всё время жизни сессии.
+				// конфиг на всё время жизни сессии. Если RunSession завершилась
+				// до вызова колбэка (например, TURN 401), слот освобождается
+				// сразу после выхода из runSession, чтобы другая группа могла
+				// доставить WG-конфиг.
 				var onConfigAttempt func(bool)
+				var cfgReleased atomic.Bool
 				if getConf {
 					onConfigAttempt = func(delivered bool) {
 						if delivered {
-							atomic.StoreInt32(&configSent, 1)
-						} else {
-							atomic.StoreInt32(&configRequestInFlight, 0)
+							cfgCoord.sent.Store(1)
+							cfgReleased.Store(true)
+						} else if cfgReleased.CompareAndSwap(false, true) {
+							cfgCoord.inFlight.Store(0)
 						}
 					}
 				}
 
 				sessStart := time.Now()
-				_, sessErr := RunSession(ctx, tp, peer, d, localPort,
+				_, sessErr := runSession(groupCtx, tp, peer, d, localPort,
 					getConf, cc, wid, &credsSnapshot, deviceID, password, stats, onConfigAttempt)
+				if getConf && cfgReleased.CompareAndSwap(false, true) && cfgCoord.sent.Load() == 0 {
+					cfgCoord.inFlight.Store(0)
+				}
 
 				// Сессия прожила достаточно долго → это был не «неудачный
 				// коннект», а нормальная работа с последующим обрывом.
@@ -235,7 +524,7 @@ func WorkerGroup(
 				}
 
 				if sessErr != nil {
-					if ctx.Err() != nil {
+					if groupCtx.Err() != nil {
 						return
 					}
 					errStr := sessErr.Error()
@@ -244,7 +533,7 @@ func WorkerGroup(
 					turnAllocAttrMissing := strings.Contains(errStrLower, "turn allocate") &&
 						strings.Contains(errStrLower, "attribute not found")
 					turnCredRefreshNeeded := turnAllocAttrMissing ||
-						turnErrorNeedsCredRefresh(errStrLower, GetVkAuthMode() == "account")
+						turnErrorNeedsCredRefresh(errStrLower, accountMode)
 
 					if strings.Contains(errStrLower, "rate limit") ||
 						strings.Contains(errStrLower, "flood control") ||
@@ -282,7 +571,7 @@ func WorkerGroup(
 					// Оставляем воркер в retry-цикле с обычным backoff.
 				}
 
-				if ctx.Err() != nil {
+				if groupCtx.Err() != nil {
 					return
 				}
 
@@ -304,7 +593,7 @@ func WorkerGroup(
 				}
 				select {
 				case <-time.After(retryDelay):
-				case <-ctx.Done():
+				case <-groupCtx.Done():
 					return
 				}
 			}
@@ -320,7 +609,11 @@ type credsFetchFunc func(ctx context.Context, hash string, streamID int) (string
 // credsFetchTimeout — предел одного получения кредов. В режиме аккаунта VK
 // получение может ждать входа пользователя в окне, поэтому дольше.
 func credsFetchTimeout(base time.Duration) time.Duration {
-	if GetVkAuthMode() == "account" && vkAccountAuthTimeout > base {
+	return credsFetchTimeoutForMode(base, GetVkAuthMode())
+}
+
+func credsFetchTimeoutForMode(base time.Duration, mode string) time.Duration {
+	if normalizeVkAuthMode(mode) == "account" && vkAccountAuthTimeout > base {
 		return vkAccountAuthTimeout
 	}
 	return base
@@ -385,12 +678,27 @@ func acquireInitialCreds(
 	captchaWait time.Duration,
 	fetch credsFetchFunc,
 ) (*Credentials, int, bool) {
+	return acquireInitialCredsWithQuota(ctx, groupID, hashes, startIndex, streamID, retryWait, captchaWait, nil, 0, fetch)
+}
+
+func acquireInitialCredsWithQuota(
+	ctx context.Context,
+	groupID int,
+	hashes []string,
+	startIndex int,
+	streamID int,
+	retryWait time.Duration,
+	captchaWait time.Duration,
+	quota *accountHashQuota,
+	workers int,
+	fetch credsFetchFunc,
+) (*Credentials, int, bool) {
 	if len(hashes) == 0 {
 		return nil, 0, false
 	}
 
 	activeIdx := normalizeHashIndex(startIndex, len(hashes))
-	log.Printf("[ГРУППА #%d] Запрос кредов (хеш: %s)", groupID, hashLabel(hashes[activeIdx]))
+	log.Printf("[ГРУППА #%d] Запрос кредов (ссылка %s)", groupID, hashLogTag(hashes[activeIdx]))
 
 	// Retry-цикл: при получении капчи VK требует подождать ~60 секунд перед
 	// повторной попыткой. Без ретраев группа умирает на первой же капче и
@@ -400,7 +708,7 @@ func acquireInitialCreds(
 			return nil, activeIdx, false
 		}
 
-		creds, idx, err := fetchCredsWithHashFailover(ctx, hashes, activeIdx, streamID, "начальный запрос", nil, fetch)
+		creds, idx, err := fetchCredsWithHashFailoverWithQuota(ctx, hashes, activeIdx, streamID, "начальный запрос", quota, groupID, workers, nil, fetch)
 		activeIdx = idx
 		if err == nil {
 			return creds, activeIdx, true
@@ -408,6 +716,11 @@ func acquireInitialCreds(
 
 		if ctx.Err() != nil || strings.Contains(err.Error(), "FATAL_AUTH") || strings.Contains(err.Error(), "context canceled") {
 			log.Printf("[ГРУППА #%d] Ошибка кредов: %v", groupID, err)
+			return nil, activeIdx, false
+		}
+
+		if errors.Is(err, errAccountHashQuotaFull) {
+			log.Printf("[ГРУППА #%d] Все живые ссылки VK уже заняты в пределах квоты — группа остановлена", groupID)
 			return nil, activeIdx, false
 		}
 
@@ -431,7 +744,7 @@ func acquireInitialCreds(
 			// только когда мёртвы все хеши пула: VK ответил окончательно,
 			// повторы не помогут.
 			msg := deadHashesMessage(hashes)
-			log.Printf("[ГРУППА #%d] Ошибка кредов: %s (%v)", groupID, msg, err)
+			log.Printf("[ГРУППА #%d] Ошибка кредов: все ссылки VK (%d) недоступны (%v)", groupID, len(hashes), err)
 			emitEvent(Event{Type: EventEvent, Name: "vk_fatal", Data: msg})
 			return nil, activeIdx, false
 		}
@@ -466,6 +779,13 @@ const (
 	anonCallsDisabledMessage      = "VK отключил анонимные звонки — включите режим «Аккаунт» в разделе «VK Авторизация» в настройках"
 	vkAccountAuthCancelledMessage = "Вход в аккаунт VK отменён"
 )
+
+// hashLogTag — короткий необратимый идентификатор ссылки для журналов
+// (SHA-256, без байтов самого приглашения).
+func hashLogTag(raw string) string {
+	sum := sha256.Sum256([]byte(canonicalAccountHash(raw)))
+	return fmt.Sprintf("#%x", sum[:3])
+}
 
 // hashLabel — безопасная подпись хеша для пользователя: максимум 8 рун,
 // короткие строки также маскируются (половина рун + многоточие), без разрыва UTF-8.
@@ -517,17 +837,38 @@ func fetchCredsWithHashFailover(
 	onBeforeAttempt func(hash string),
 	fetch credsFetchFunc,
 ) (*Credentials, int, error) {
+	return fetchCredsWithHashFailoverWithQuota(ctx, hashes, activeIndex, streamID, reason, nil, 0, 0, onBeforeAttempt, fetch)
+}
+
+func fetchCredsWithHashFailoverWithQuota(
+	ctx context.Context,
+	hashes []string,
+	activeIndex int,
+	streamID int,
+	reason string,
+	quota *accountHashQuota,
+	groupID int,
+	workers int,
+	onBeforeAttempt func(hash string),
+	fetch credsFetchFunc,
+) (*Credentials, int, error) {
 	if len(hashes) == 0 {
 		return nil, 0, fmt.Errorf("no VK hashes configured")
 	}
 
 	idx := normalizeHashIndex(activeIndex, len(hashes))
 	var lastErr error
+	skippedByQuota := false
 	for tried := 0; tried < len(hashes); tried++ {
 		if ctx.Err() != nil {
 			return nil, idx, ctx.Err()
 		}
 		hash := hashes[idx]
+		if quota != nil && !quota.tryAcquire(groupID, hash, workers) {
+			skippedByQuota = true
+			idx = (idx + 1) % len(hashes)
+			continue
+		}
 		if onBeforeAttempt != nil {
 			onBeforeAttempt(hash)
 		}
@@ -539,8 +880,15 @@ func fetchCredsWithHashFailover(
 		// Перебираем хеши только при мёртвом звонке. Запрет анонимных звонков
 		// (AnonCallsDisabledError) и отмена входа — не про конкретный хеш:
 		// возвращаем сразу.
-		if _, isDead := asCallUnavailableError(err); !isDead || len(hashes) <= 1 || tried == len(hashes)-1 {
+		_, isDead := asCallUnavailableError(err)
+		if !isDead {
 			return nil, idx, err
+		}
+		if quota != nil {
+			quota.releaseHash(groupID, hash)
+		}
+		if len(hashes) <= 1 || tried == len(hashes)-1 {
+			break
 		}
 		nextIdx := (idx + 1) % len(hashes)
 		// VK уже ответил на первый хеш — этап DNS пройден, сообщаем схеме до
@@ -550,8 +898,11 @@ func fetchCredsWithHashFailover(
 		// Тег [ХЕШ VK] — предупреждение (classifyLevel в backend): подключение
 		// продолжается на другом хеше, но мёртвый хеш стоит убрать.
 		log.Printf("[ХЕШ VK] Ссылка VK (%s) не найдена или удалена (%v) — пропущена (%s), пробуем хеш #%d/%d (%s); удалите её в настройках",
-			hashLabel(hash), err, reason, nextIdx+1, len(hashes), hashLabel(hashes[nextIdx]))
+			hashLogTag(hash), err, reason, nextIdx+1, len(hashes), hashLogTag(hashes[nextIdx]))
 		idx = nextIdx
+	}
+	if skippedByQuota {
+		return nil, idx, errAccountHashQuotaFull
 	}
 	return nil, idx, lastErr
 }
@@ -568,12 +919,31 @@ func refreshGroupCreds(
 	fetch credsFetchFunc,
 	publish func(*Credentials),
 ) (*Credentials, error) {
-	newCreds, newHashIndex, err := fetchCredsWithHashFailover(
+	return refreshGroupCredsWithQuota(ctx, hashes, activeHashIndex, streamID, reason, nil, 0, 0, onBeforeAttempt, fetch, publish)
+}
+
+func refreshGroupCredsWithQuota(
+	ctx context.Context,
+	hashes []string,
+	activeHashIndex *int,
+	streamID int,
+	reason string,
+	quota *accountHashQuota,
+	groupID int,
+	workers int,
+	onBeforeAttempt func(hash string),
+	fetch credsFetchFunc,
+	publish func(*Credentials),
+) (*Credentials, error) {
+	newCreds, newHashIndex, err := fetchCredsWithHashFailoverWithQuota(
 		ctx,
 		hashes,
 		*activeHashIndex,
 		streamID,
 		reason,
+		quota,
+		groupID,
+		workers,
 		onBeforeAttempt,
 		fetch,
 	)
@@ -670,13 +1040,23 @@ func normalizeVKJoinHash(input string) string {
 	return s
 }
 
+// configCoordinator гарантирует, что GETCONF выполняется ровно один раз на
+// запуск Core, даже если первая группа завершилась до доставки WG-конфига.
+type configCoordinator struct {
+	sent     atomic.Int32
+	inFlight atomic.Int32
+}
+
 // TurnParams — конфигурация TURN
 type TurnParams struct {
-	Host     string
-	Port     string
-	Hashes   []string
-	WrapKey  []byte // Password-derived WRAP key (32 bytes), nil = disabled
-	ObfsMode string // "audio" or "video" — RTP masking mode
+	Host         string
+	Port         string
+	Hashes       []string
+	WrapKey      []byte // Password-derived WRAP key (32 bytes), nil = disabled
+	ObfsMode     string // "audio" or "video" — RTP masking mode
+	VkAuthMode   string // закреплённый за сессией режим VK-авторизации
+	accountQuota *accountHashQuota
+	cfgCoord     *configCoordinator
 }
 
 // Credentials — учетные данные TURN

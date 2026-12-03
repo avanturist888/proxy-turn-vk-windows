@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -75,15 +76,39 @@ func vkLogf(format string, args ...interface{}) {
 }
 
 // FetchVkAccountTurnCreds получает TURN-креды звонка hash через аккаунт VK.
-// Тихий путь — скрытое окно с сохранённым входом; если нужен вход, вызывает
-// onInteractive (один раз) и показывает окно. ctx отменяет ожидание и
-// закрывает окно; закрытие окна пользователем — core.ErrVkAccountAuthCancelled.
+// Сначала — HTTP API по сохранённой сессии (vk_api_join.go, доли секунды).
+// Если VK ответил, что звонок мёртв, — сразу *core.CallUnavailableError, без
+// окна. Иначе (нет сессии, протухла, сеть) — окно VK: тихий путь — скрытое
+// окно с сохранённым входом; если нужен вход, вызывает onInteractive (один
+// раз) и показывает окно. ctx отменяет ожидание и закрывает окно; закрытие
+// окна пользователем — core.ErrVkAccountAuthCancelled.
 func FetchVkAccountTurnCreds(ctx context.Context, appCtx context.Context, hash string, onInteractive func()) (user, pass string, urls []string, err error) {
 	hash = strings.TrimSpace(hash)
 	if hash == "" {
 		return "", "", nil, fmt.Errorf("empty VK call hash")
 	}
 	vkAuth.setAppCtx(appCtx)
+	if err := ctx.Err(); err != nil {
+		return "", "", nil, err
+	}
+
+	started := time.Now()
+	creds, apiErr := vkAPI.join(ctx, hash)
+	if apiErr == nil {
+		vkLogf("TURN-креды аккаунта получены через API за %d мс (ссылка %s, urls=%d)",
+			time.Since(started).Milliseconds(), shortHash(hash), len(creds.URLs))
+		return creds.User, creds.Pass, creds.URLs, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", "", nil, err
+	}
+	var dead *core.CallUnavailableError
+	if errors.As(apiErr, &dead) {
+		vkLogf("Звонок недоступен (ссылка %s): %v", shortHash(hash), apiErr)
+		return "", "", nil, apiErr
+	}
+	vkLogf("Вход через API не удался (%v) — открываю окно VK", apiErr)
+
 	if err := acquireVkWebView(ctx); err != nil {
 		return "", "", nil, err
 	}
@@ -102,8 +127,8 @@ func FetchVkAccountTurnCreds(ctx context.Context, appCtx context.Context, hash s
 		startURL:      vkCallJoinURL + hash,
 		onInteractive: onInteractive,
 	}
-	vkLogf("Получение TURN-кредов аккаунта (хеш %s...)", shortHash(hash))
-	creds, err := runVkWebViewSession(ctx, s)
+	vkLogf("Получение TURN-кредов аккаунта (ссылка %s)", shortHash(hash))
+	creds, err = runVkWebViewSession(ctx, s)
 	if err != nil {
 		vkLogf("Окно VK завершилось без кредов: %v", err)
 		return "", "", nil, err
@@ -163,6 +188,7 @@ type vkWebSession struct {
 	turn        chan turnCredsPayload // креды из перехватчика страницы
 	callErr     chan error            // VK ответил странице, что звонок недоступен
 	scriptAdded chan uintptr          // HRESULT регистрации перехватчика
+	cookies     chan vkCookieResult   // ответ GetCookies (снятие сессии для API)
 }
 
 // vkActiveSession — открытое сейчас окно (не больше одного, см. vkWebViewLock):
@@ -209,6 +235,7 @@ func (s *vkWebSession) run(ctx context.Context) (turnCredsPayload, error) {
 	s.turn = make(chan turnCredsPayload, 1)
 	s.callErr = make(chan error, 1)
 	s.scriptAdded = make(chan uintptr, 1)
+	s.cookies = make(chan vkCookieResult, 1)
 
 	hInst := win.GetModuleHandle(nil)
 	className, _ := syscall.UTF16PtrFromString(fmt.Sprintf("WdttVkWin_%d", vkClassCounter.Add(1)))
@@ -360,6 +387,11 @@ func (s *vkWebSession) run(ctx context.Context) (turnCredsPayload, error) {
 		}
 		select {
 		case creds := <-s.turn:
+			// Вход в профиле окна рабочий — сохраняем сессию, чтобы
+			// следующие креды брать через API, без окна.
+			if err := s.saveSessionCookies(ctx, webview); err != nil {
+				return none, err
+			}
 			return creds, nil
 		case err := <-s.callErr:
 			return none, err
@@ -371,6 +403,9 @@ func (s *vkWebSession) run(ctx context.Context) (turnCredsPayload, error) {
 				switch {
 				case s.mode == vkModeLogin:
 					if isVkLoggedIn(uri) {
+						if err := s.saveSessionCookies(ctx, webview); err != nil {
+							return none, err
+						}
 						return none, nil
 					}
 				case shown && isVkLoggedIn(uri):
@@ -756,9 +791,59 @@ var navStartingHandlerFn = navStartingHandlerVtbl{
 	windows.NewCallback(navStartingHandlerInvoke),
 }
 
-func navStartingHandlerQI(this uintptr, refiid uintptr, object *uintptr) uintptr {
-	*object = this
-	return 0
+const (
+	comSOK          uintptr = 0
+	comENoInterface uintptr = 0x80004002
+	comEPointer     uintptr = 0x80004003
+)
+
+var (
+	// IID_IUnknown ({00000000-0000-0000-C000-000000000046}).
+	iidIUnknown = windows.GUID{
+		Data1: 0x00000000,
+		Data2: 0x0000,
+		Data3: 0x0000,
+		Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46},
+	}
+	// IID_ICoreWebView2NavigationStartingEventHandler ({9ADBE429-F36D-432B-9DDC-F8881FBD76E3}).
+	iidNavStartingEventHandler = windows.GUID{
+		Data1: 0x9ADBE429,
+		Data2: 0xF36D,
+		Data3: 0x432B,
+		Data4: [8]byte{0x9D, 0xDC, 0xF8, 0x88, 0x1F, 0xBD, 0x76, 0xE3},
+	}
+	// IID_ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler ({B99369F3-9B11-47B5-BC6F-8E7895FCEA17}).
+	iidAddScriptCompletedHandler = windows.GUID{
+		Data1: 0xB99369F3,
+		Data2: 0x9B11,
+		Data3: 0x47B5,
+		Data4: [8]byte{0xBC, 0x6F, 0x8E, 0x78, 0x95, 0xFC, 0xEA, 0x17},
+	}
+)
+
+// comQueryInterface проверяет IID для статических COM-обработчиков WebView2:
+// подтверждает только IUnknown и собственный интерфейс обработчика.
+func comQueryInterface(this uintptr, refiid *windows.GUID, object *uintptr, supported windows.GUID) uintptr {
+	if object == nil {
+		return comEPointer
+	}
+	if refiid == nil {
+		*object = 0
+		return comENoInterface
+	}
+	if *refiid == iidIUnknown || *refiid == supported {
+		*object = this
+		return comSOK
+	}
+	*object = 0
+	return comENoInterface
+}
+
+func navStartingHandlerQI(this uintptr, refiid *windows.GUID, object *uintptr) uintptr {
+	return comQueryInterface(this, refiid, object, iidNavStartingEventHandler)
+}
+func scriptAddedHandlerQI(this uintptr, refiid *windows.GUID, object *uintptr) uintptr {
+	return comQueryInterface(this, refiid, object, iidAddScriptCompletedHandler)
 }
 func navStartingHandlerAddRef(this uintptr) uintptr  { return 1 }
 func navStartingHandlerRelease(this uintptr) uintptr { return 1 }
@@ -773,7 +858,7 @@ var vkScriptAddedHandler = scriptAddedHandler{vtbl: &scriptAddedHandlerFn}
 
 var scriptAddedHandlerFn = navStartingHandlerVtbl{
 	wv2IUnknownVtbl{
-		windows.NewCallback(navStartingHandlerQI),
+		windows.NewCallback(scriptAddedHandlerQI),
 		windows.NewCallback(navStartingHandlerAddRef),
 		windows.NewCallback(navStartingHandlerRelease),
 	},

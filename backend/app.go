@@ -112,6 +112,7 @@ func (a *App) restoreSettings() {
 	st := a.store.GetSettings()
 	a.closeAction.Store(st.CloseAction)
 	core.SetVkAuthMode(st.VkAuthMode)
+	core.SetAccountWorkersPerHash(st.AccountWorkersPerHash)
 	if st.AutoStart {
 		_ = SetAutoStart(true)
 	}
@@ -286,6 +287,20 @@ func (a *App) SetVkAuthMode(mode string) string {
 	result := core.SetVkAuthMode(mode)
 	_ = a.store.UpdateSettings(func(st AppSettings) AppSettings {
 		st.VkAuthMode = result
+		return st
+	})
+	return result
+}
+
+// GetAccountWorkersPerHash — число потоков на ссылку VK в режиме аккаунта (1..10).
+func (a *App) GetAccountWorkersPerHash() int { return core.GetAccountWorkersPerHash() }
+
+// SetAccountWorkersPerHash — установить и сохранить число потоков на ссылку VK
+// в режиме аккаунта (1..10; <=0 — значение по умолчанию 8).
+func (a *App) SetAccountWorkersPerHash(n int) int {
+	result := core.SetAccountWorkersPerHash(n)
+	_ = a.store.UpdateSettings(func(st AppSettings) AppSettings {
+		st.AccountWorkersPerHash = result
 		return st
 	})
 	return result

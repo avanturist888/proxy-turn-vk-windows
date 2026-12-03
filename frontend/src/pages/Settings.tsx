@@ -6,7 +6,7 @@ import { themeStore } from '../lib/stores/themeStore';
 import { toastStore } from '../lib/stores/toastStore';
 import type { AppSettings } from '../lib/types';
 import { DNS_PRESETS, FINGERPRINT_OPTIONS } from '../lib/types';
-import { SetTrayEnabled, SetAutoStart, GetAutoStart, SetCloseActionPreference, SetVkAuthMode, GetVkAuthMode, VkLogin } from '../../wailsjs/go/backend/App';
+import { SetTrayEnabled, SetAutoStart, GetAutoStart, SetCloseActionPreference, SetVkAuthMode, GetVkAuthMode, GetAccountWorkersPerHash, SetAccountWorkersPerHash, VkLogin } from '../../wailsjs/go/backend/App';
 import { EventsOn } from '../../wailsjs/runtime/runtime';
 
 function extractHashInput(raw: string): string {
@@ -29,6 +29,7 @@ export default function Settings() {
   const [dnsCustomRaw, setDnsCustomRaw] = useState(settings.dnsCustom || '');
   const [wgIface, setWgIface] = useState(settings.wgInterface || 'WDTT');
   const [vkAuthMode, setVkAuthMode] = useState<'anonymous' | 'account'>('anonymous');
+  const [accountPerHash, setAccountPerHash] = useState<number>(8);
   const [vkLoginBusy, setVkLoginBusy] = useState(false);
 
   useEffect(() => tunnelStore.subscribe(setTunnelState), []);
@@ -36,6 +37,9 @@ export default function Settings() {
   useEffect(() => {
     GetVkAuthMode().then(mode => {
       setVkAuthMode(mode as 'anonymous' | 'account');
+    }).catch(() => {});
+    GetAccountWorkersPerHash().then(n => {
+      if (n >= 1 && n <= 10) setAccountPerHash(n);
     }).catch(() => {});
   }, []);
 
@@ -348,7 +352,7 @@ export default function Settings() {
         {/* VK Auth Mode */}
         <div className="sp-section-label">VK Авторизация</div>
         <div className="sp-card">
-          <div className="sp-row">
+          <div className={`sp-row${locked ? ' sp-row-locked' : ''}`}>
             <span className="sp-label">
               <span className="sp-label-main">
                 <IconBrandVk size={16} />
@@ -363,6 +367,7 @@ export default function Settings() {
             <div className="sp-seg">
               <button
                 className={`sp-seg-btn${vkAuthMode === 'anonymous' ? ' sp-seg-btn--active' : ''}`}
+                disabled={locked}
                 onClick={() => {
                   SetVkAuthMode('anonymous').then(() => {
                     setVkAuthMode('anonymous');
@@ -372,6 +377,7 @@ export default function Settings() {
               >Аноним</button>
               <button
                 className={`sp-seg-btn${vkAuthMode === 'account' ? ' sp-seg-btn--active' : ''}`}
+                disabled={locked}
                 onClick={() => {
                   SetVkAuthMode('account').then(() => {
                     setVkAuthMode('account');
@@ -382,15 +388,42 @@ export default function Settings() {
             </div>
           </div>
           {vkAuthMode === 'account' && (
-            <div className="sp-row">
-              <span className="sp-label">
-                <span className="sp-label-main">Вход в аккаунт VK</span>
-                <span className="sp-label-sub">необязательно: при подключении окно VK откроется само, если нужен вход</span>
-              </span>
-              <button className="sp-seg-btn" disabled={vkLoginBusy} onClick={vkSignIn}>
-                {vkLoginBusy ? 'Окно VK открыто…' : 'Войти в VK'}
-              </button>
-            </div>
+            <>
+              <div className="sp-row">
+                <span className="sp-label">
+                  <span className="sp-label-main">Вход в аккаунт VK</span>
+                  <span className="sp-label-sub">необязательно: при подключении окно VK откроется само, если нужен вход</span>
+                </span>
+                <button className="sp-seg-btn" disabled={vkLoginBusy} onClick={vkSignIn}>
+                  {vkLoginBusy ? 'Окно VK открыто…' : 'Войти в VK'}
+                </button>
+              </div>
+              <div className={`sp-row${locked ? ' sp-row-locked' : ''}`}>
+                <span className="sp-label">
+                  <span className="sp-label-main">Потоков на ссылку VK</span>
+                  <span className="sp-label-sub">
+                    {accountPerHash <= 8
+                      ? '8 по умолчанию: 2 потока запаса на переподключение'
+                      : `${accountPerHash} из 10: меньше запаса при смене сети`}
+                  </span>
+                </span>
+                <div className="sp-seg">
+                  {[8, 9, 10].map(n => (
+                    <button
+                      key={n}
+                      className={`sp-seg-btn${accountPerHash === n ? ' sp-seg-btn--active' : ''}`}
+                      disabled={locked}
+                      onClick={() => {
+                        SetAccountWorkersPerHash(n).then(applied => {
+                          setAccountPerHash(applied);
+                          toastStore.show(`Потоков на ссылку VK: ${applied}`, 2000);
+                        }).catch(() => {});
+                      }}
+                    >{n}</button>
+                  ))}
+                </div>
+              </div>
+            </>
           )}
         </div>
 

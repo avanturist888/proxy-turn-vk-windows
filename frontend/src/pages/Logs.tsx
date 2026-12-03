@@ -39,11 +39,12 @@ function miniEntry(entry: LogEntry): LogEntry {
   const kv = entry.key || '';
 
   if (kv === '__workers__' || msg.includes('Воркеров:')) {
+    const t = msg.match(/Воркеров:\s*(\d+)/);
     const g = msg.match(/групп:\s*(\d+)/);
     const w = msg.match(/по\s*(\d+)/);
     const groups = g ? g[1] : '?';
-    const perGroup = w ? w[1] : '?';
-    return { ...entry, message: `[Основной] Хешей=${groups}, Потоков=${+groups * +perGroup}` };
+    const total = t ? t[1] : (g && w ? String(+g[1] * +w[1]) : '?');
+    return { ...entry, message: `[Основной] Хешей=${groups}, Потоков=${total}` };
   }
   if (kv === 'wrap') {
     return { ...entry, message: `[WRAP] Ключ выведен из пароля, режим RTP AEAD активен` };

@@ -28,7 +28,7 @@ function assignKey(message: string, level: LogLevel): { key?: string; priority?:
     return { key: 'pipeline_error', priority: 1 };
   }
   if (message.includes('[ХЕШ VK]')) {
-    const hash = message.match(/\(([^()]+…)\)/);
+    const hash = message.match(/\((#[0-9a-f]{6}|[^()]+…)\)/);
     return { key: 'vk_warn' + (hash ? ':' + hash[1] : ''), priority: 1 };
   }
   if (message.includes('[CORE] Воркеров:') || /Воркеров:\s*\d+/.test(message)) {

@@ -105,6 +105,7 @@ func TestParseTurnMessage(t *testing.T) {
 }
 
 func TestFetchVkAccountTurnCredsCancelledWhileWaiting(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
 	// Окно занято другим запросом — ожидание уважает ctx и не открывает WebView2.
 	if err := acquireVkWebView(context.Background()); err != nil {
 		t.Fatal(err)
@@ -186,12 +187,42 @@ func TestSwitchParamsUsesCurrentVkAuthMode(t *testing.T) {
 
 func TestReconnectParamsUseCurrentVkAuthMode(t *testing.T) {
 	prev := core.GetVkAuthMode()
-	t.Cleanup(func() { core.SetVkAuthMode(prev) })
-	// Сессия упала в режиме «аноним», пользователь уже включил «Аккаунт».
-	saved := ConnectParams{Profile: "alpha", VkAuthMode: "anonymous", AutoReconnect: true}
+	prevPerHash := core.GetAccountWorkersPerHash()
+	t.Cleanup(func() {
+		core.SetVkAuthMode(prev)
+		core.SetAccountWorkersPerHash(prevPerHash)
+	})
+	// Сессия упала в режиме «аноним», пользователь уже включил «Аккаунт» и выбрал 10/ссылку.
+	saved := ConnectParams{Profile: "alpha", VkAuthMode: "anonymous", AccountWorkersPerHash: 8, AutoReconnect: true}
 	core.SetVkAuthMode("account")
-	if p := withCurrentVkAuthMode(saved); p.VkAuthMode != "account" || p.Profile != "alpha" || !p.AutoReconnect {
-		t.Fatalf("reconnect must use the current mode, got %+v", p)
+	core.SetAccountWorkersPerHash(10)
+	if p := withCurrentVkAuthMode(saved); p.VkAuthMode != "account" || p.AccountWorkersPerHash != 10 || p.Profile != "alpha" || !p.AutoReconnect {
+		t.Fatalf("reconnect must use the current mode and per-hash limit, got %+v", p)
+	}
+}
+
+func TestAccountWorkersPerHashPersistedInStore(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	prevMode := core.GetVkAuthMode()
+	prevPerHash := core.GetAccountWorkersPerHash()
+	t.Cleanup(func() {
+		core.SetVkAuthMode(prevMode)
+		core.SetAccountWorkersPerHash(prevPerHash)
+	})
+
+	app := &App{store: NewStore()}
+	if got := app.SetAccountWorkersPerHash(10); got != 10 {
+		t.Fatalf("SetAccountWorkersPerHash(10) = %d, want 10", got)
+	}
+	if got := app.GetAccountWorkersPerHash(); got != 10 {
+		t.Fatalf("GetAccountWorkersPerHash() = %d, want 10", got)
+	}
+	// Повторная загрузка настроек с диска восстанавливает выбранный лимит.
+	core.SetAccountWorkersPerHash(8)
+	app2 := &App{store: NewStore()}
+	app2.restoreSettings()
+	if got := core.GetAccountWorkersPerHash(); got != 10 {
+		t.Fatalf("restoreSettings did not restore AccountWorkersPerHash=10, got %d", got)
 	}
 }
 
@@ -205,6 +236,9 @@ func pipelineTimerOff(pc *pipelineController) bool {
 // ядро ждёт его на начальном подключении — 30-секундный таймер этапа не
 // должен оборвать сессию, пока идёт ожидание.
 func TestVkAccountFetchWaitingForWindowHoldsPipeline(t *testing.T) {
+	// Путь через API читает куки из configDir(): только временный APPDATA,
+	// без сохранённой сессии — сразу к окну VK.
+	t.Setenv("APPDATA", t.TempDir())
 	o, pc, stopped := testPipeline(t)
 	o.appCtx = nil // события UI заглушены; глобальный контекст окна VK не трогаем
 	if err := acquireVkWebView(context.Background()); err != nil {

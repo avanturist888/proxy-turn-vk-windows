@@ -158,11 +158,12 @@ func switchParams(base ConnectParams, name string) ConnectParams {
 	return withCurrentVkAuthMode(p)
 }
 
-// withCurrentVkAuthMode — параметры с текущим режимом VK-авторизации из
-// настроек: сохранённые параметры (last_connect.json, упавшая сессия) могут
-// нести старый режим, а core.New записал бы его обратно в ядро.
+// withCurrentVkAuthMode — параметры с текущими настройками VK-авторизации:
+// сохранённые параметры (last_connect.json, упавшая сессия) могут нести старый
+// режим или лимит потоков на ссылку.
 func withCurrentVkAuthMode(p ConnectParams) ConnectParams {
 	p.VkAuthMode = core.GetVkAuthMode()
+	p.AccountWorkersPerHash = core.GetAccountWorkersPerHash()
 	return p
 }
 

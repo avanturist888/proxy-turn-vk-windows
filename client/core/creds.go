@@ -378,10 +378,25 @@ func vkDelayRandom(minMs, maxMs int) {
 // ─── Cached credential fetcher ───
 
 func getVkCredsCached(ctx context.Context, link string, streamID int) (string, string, []string, error) {
+	return getVkCredsCachedForMode(ctx, link, streamID, "")
+}
+
+// getVkCredsCachedForMode получает TURN-креды из кэша или от VK. Если pinnedMode
+// непуст (закреплён за сессией при Core.Start), используется именно он — смена
+// глобальной настройки во время активного подключения не подменяет режим
+// работающей сессии и не обходит её план воркеров/квоту.
+func getVkCredsCachedForMode(ctx context.Context, link string, streamID int, pinnedMode string) (string, string, []string, error) {
 	cache := getStreamCache(streamID)
 	cacheID := getCacheID(streamID)
 
-	mode := GetVkAuthMode()
+	resolveMode := func() string {
+		if strings.TrimSpace(pinnedMode) != "" {
+			return normalizeVkAuthMode(pinnedMode)
+		}
+		return GetVkAuthMode()
+	}
+
+	mode := resolveMode()
 	cache.mutex.RLock()
 	if cache.creds.usableFor(link, mode) {
 		expires := time.Until(cache.creds.ExpiresAt)
@@ -397,9 +412,9 @@ func getVkCredsCached(ctx context.Context, link string, streamID int) (string, s
 	cache.mutex.Lock()
 	defer cache.mutex.Unlock()
 
-	// Перечитываем режим под блокировкой и передаём именно его в fetch:
-	// так смена режима во время ожидания не смешает метку кэша и способ запроса.
-	mode = GetVkAuthMode()
+	// Перечитываем режим под блокировкой (если не закреплён за сессией) и
+	// передаём именно его в fetch: так метка кэша и способ запроса всегда совпадают.
+	mode = resolveMode()
 	if cache.creds.usableFor(link, mode) {
 		return cache.creds.Username, cache.creds.Password, cloneStringSlice(cache.creds.ServerAddrs), nil
 	}
@@ -939,6 +954,12 @@ func isWebViewCaptchaTimeout(err error) bool {
 
 func GetCreds(ctx context.Context, link string, streamID int) (string, string, []string, error) {
 	return getVkCredsCached(ctx, link, streamID)
+}
+
+// GetCredsForMode получает TURN-креды строго в закреплённом за сессией режиме
+// (account/anonymous/legacy), игнорируя переключение глобальной настройки.
+func GetCredsForMode(ctx context.Context, link string, streamID int, mode string) (string, string, []string, error) {
+	return getVkCredsCachedForMode(ctx, link, streamID, mode)
 }
 
 // ─── DNS dialer setup ───
