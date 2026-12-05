@@ -330,12 +330,13 @@ func (c *Core) Start(ctx context.Context) (<-chan Event, error) {
 		defer TeardownWindowsWireGuard()
 		applyConfig := func(rawConf string, fromCache bool) {
 			finalConf := patchWGConfig(rawConf, c.cfg.WGConfigMTU)
+			redactedConf := redactWGConfig(finalConf)
 			log.Println("╔══════════════ WireGuard Конфиг ══════════════╗")
-			for _, line := range strings.Split(finalConf, "\n") {
+			for _, line := range strings.Split(redactedConf, "\n") {
 				log.Printf("║ %-44s ║", line)
 			}
 			log.Println("╚══════════════════════════════════════════════╝")
-			c.emit(Event{Type: EventEvent, Name: "wg_config", Data: finalConf})
+			c.emit(Event{Type: EventEvent, Name: "wg_config", Data: redactedConf})
 
 			if c.cfg.AutoWG {
 				if err := SetupWindowsWireGuard(finalConf, c.cfg.WGInterface, customDNS, c.cfg.ExcludeDomains); err != nil {

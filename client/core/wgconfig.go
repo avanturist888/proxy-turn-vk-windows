@@ -53,3 +53,26 @@ func patchWGConfig(raw string, mtu int) string {
 
 	return strings.Join(out, "\n")
 }
+
+// redactWGConfig заменяет значения секретных ключей WireGuard (PrivateKey,
+// PresharedKey) на <redacted> для безопасного логирования и событий UI.
+func redactWGConfig(conf string) string {
+	lines := strings.Split(conf, "\n")
+	for i, line := range lines {
+		cr := ""
+		if strings.HasSuffix(line, "\r") {
+			cr = "\r"
+			line = strings.TrimSuffix(line, "\r")
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq < 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:eq])
+		switch strings.ToLower(key) {
+		case "privatekey", "presharedkey", "private_key", "preshared_key":
+			lines[i] = key + " = <redacted>" + cr
+		}
+	}
+	return strings.Join(lines, "\n")
+}

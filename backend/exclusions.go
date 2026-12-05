@@ -114,42 +114,5 @@ func normalizeDomain(d string) string {
 // validateDomain проверяет корректность паттерна домена.
 // Допускает wildcards (только префиксный "*.example.com").
 func validateDomain(d string) error {
-	if d == "" {
-		return errEmptyDomain
-	}
-	if strings.ContainsAny(d, " \t\n\r") {
-		return errDomainHasSpaces
-	}
-	if strings.Contains(d, "://") {
-		return errDomainHasScheme
-	}
-	if strings.Contains(d, "/") {
-		return errDomainHasPath
-	}
-	// Wildcard допустим только в начале и только один раз.
-	if strings.Count(d, "*") > 1 {
-		return errDomainMultiWildcard
-	}
-	if strings.Contains(d, "*") && !strings.HasPrefix(d, "*.") {
-		return errDomainBadWildcard
-	}
-	// Базовая проверка: должен содержать точку (кроме "localhost").
-	if d != "localhost" && !strings.Contains(d, ".") {
-		return errDomainNoDot
-	}
-	return nil
+	return core.ValidateExcludeDomain(d)
 }
-
-type domainError struct{ msg string }
-
-func (e *domainError) Error() string { return e.msg }
-
-var (
-	errEmptyDomain       = &domainError{"домен не может быть пустым"}
-	errDomainHasSpaces   = &domainError{"домен не должен содержать пробелов"}
-	errDomainHasScheme   = &domainError{"домен не должен содержать схему (http://, https://)"}
-	errDomainHasPath     = &domainError{"домен не должен содержать путь (/...)"}
-	errDomainMultiWildcard = &domainError{"допускается только один wildcard (*) в начале паттерна"}
-	errDomainBadWildcard = &domainError{"wildcard (*) допускается только в формате *.example.com"}
-	errDomainNoDot       = &domainError{"домен должен содержать точку (например, example.com)"}
-)

@@ -11,7 +11,91 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
+
+type excludeDomainError struct{ msg string }
+
+func (e *excludeDomainError) Error() string { return e.msg }
+
+var (
+	errEmptyDomain         = &excludeDomainError{"домен не может быть пустым"}
+	errDomainHasSpaces     = &excludeDomainError{"домен не должен содержать пробелов или управляющих символов"}
+	errDomainHasScheme     = &excludeDomainError{"домен не должен содержать схему (http://, https://)"}
+	errDomainHasPath       = &excludeDomainError{"домен не должен содержать путь (/ или \\)"}
+	errDomainHasColon      = &excludeDomainError{"домен не должен содержать двоеточие (:)"}
+	errDomainMultiWildcard = &excludeDomainError{"допускается только один wildcard (*) в начале паттерна"}
+	errDomainBadWildcard   = &excludeDomainError{"wildcard (*) допускается только в формате *.example.com"}
+	errDomainNoDot         = &excludeDomainError{"домен должен содержать точку (например, example.com)"}
+	errDomainIPLiteral     = &excludeDomainError{"укажите доменное имя, а не IP-адрес"}
+	errDomainInvalidChars  = &excludeDomainError{"некорректное доменное имя"}
+)
+
+// ValidateExcludeDomain проверяет корректность паттерна домена исключений
+// (точное имя "example.com", "localhost" или префиксный wildcard "*.example.com").
+// Отклоняет пути Windows/URL (\, /), диски/порты (:), пробелы, IP-адреса и
+// некорректные метки DNS.
+func ValidateExcludeDomain(d string) error {
+	if d == "" {
+		return errEmptyDomain
+	}
+	for _, r := range d {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return errDomainHasSpaces
+		}
+	}
+	if strings.Contains(d, "://") {
+		return errDomainHasScheme
+	}
+	if strings.ContainsAny(d, `/\`) {
+		return errDomainHasPath
+	}
+	if strings.Contains(d, ":") {
+		return errDomainHasColon
+	}
+	if strings.Count(d, "*") > 1 {
+		return errDomainMultiWildcard
+	}
+	wildcard := false
+	host := d
+	if strings.Contains(d, "*") {
+		if !strings.HasPrefix(d, "*.") {
+			return errDomainBadWildcard
+		}
+		wildcard = true
+		host = d[2:]
+		if host == "" {
+			return errDomainBadWildcard
+		}
+	}
+	if len(host) > 253 {
+		return errDomainInvalidChars
+	}
+	if net.ParseIP(host) != nil {
+		return errDomainIPLiteral
+	}
+	if wildcard {
+		if !strings.Contains(host, ".") {
+			return errDomainBadWildcard
+		}
+	} else if host != "localhost" && !strings.Contains(host, ".") {
+		return errDomainNoDot
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return errDomainInvalidChars
+		}
+		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return errDomainInvalidChars
+		}
+		for _, r := range label {
+			if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-' && r != '_' {
+				return errDomainInvalidChars
+			}
+		}
+	}
+	return nil
+}
 
 // ─── Persistence ─────────────────────────────────────────────────────────────
 
@@ -124,9 +208,14 @@ func newDomainExcluder(patterns []string, gateway, iface string, dnsServers []st
 	normalized := make([]string, 0, len(patterns))
 	for _, p := range patterns {
 		p = strings.TrimSpace(strings.ToLower(p))
-		if p != "" {
-			normalized = append(normalized, p)
+		if p == "" {
+			continue
 		}
+		if err := ValidateExcludeDomain(p); err != nil {
+			log.Printf("[DOMEXCL] Пропущен некорректный паттерн %q: %v", p, err)
+			continue
+		}
+		normalized = append(normalized, p)
 	}
 	return &domainExcluder{
 		patterns:       normalized,
