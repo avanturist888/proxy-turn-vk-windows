@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -528,11 +529,23 @@ func setWindowsInterfaceDNS(iface, dns string) error {
 	return runNetsh("interface", "ipv4", "set", "dnsservers", fmt.Sprintf("name=%s", iface), "source=static", fmt.Sprintf("address=%s", dns), "register=primary", "validate=no")
 }
 
-// getInterfaceDNSConfig reads every IPv4 DNS server without line-based netsh
-// parsing (the first DHCP address shares a line with a localized label). The
-// per-interface registry value distinguishes explicit static DNS from DHCP;
-// DhcpNameServer may remain populated even when static DNS takes precedence.
+// getInterfaceDNSConfig reads every IPv4 DNS server and distinguishes explicit
+// static DNS from DHCP via the per-interface registry value (DhcpNameServer may
+// remain populated even when static DNS takes precedence). Prefers the
+// in-process Win32 path so WM_ENDSESSION shutdown never spawns powershell.exe;
+// falls back to PowerShell only when the native API is unavailable.
 func getInterfaceDNSConfig(iface string) (interfaceDNSConfig, error) {
+	cfg, err := getInterfaceDNSConfigNativeFn(iface)
+	if err == nil {
+		return cfg, nil
+	}
+	if !errors.Is(err, errNativeDNSUnsupported) {
+		return interfaceDNSConfig{}, err
+	}
+	return getInterfaceDNSConfigPSFn(iface)
+}
+
+func getInterfaceDNSConfigPS(iface string) (interfaceDNSConfig, error) {
 	const ps = `
 $alias = $env:WDTT_DNS_IFACE
 $servers = @(Get-DnsClientServerAddress -InterfaceAlias $alias -AddressFamily IPv4 -ErrorAction Stop |
@@ -584,13 +597,24 @@ func getInterfaceDNS(iface string) []string {
 	return cfg.servers
 }
 
-// setInterfaceDNS ставит список DNS-серверов на интерфейс. Первый сервер
-// ставится через "set dnsservers source=static address=...", остальные
-// добавляются через "add dnsservers".
+// setInterfaceDNS ставит список DNS-серверов на интерфейс. Сначала пробует
+// нативный in-process Win32 API SetInterfaceDnsSettings (атомарно и без спавна
+// netsh.exe); при отсутствии API на старых версиях Windows откатывается на netsh.
 func setInterfaceDNS(iface string, servers []string) error {
 	if len(servers) == 0 {
 		return nil
 	}
+	err := setInterfaceDNSNativeFn(iface, interfaceDNSConfig{source: "static", servers: servers})
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, errNativeDNSUnsupported) {
+		return err
+	}
+	return setInterfaceDNSNetshFn(iface, servers)
+}
+
+func setInterfaceDNSNetsh(iface string, servers []string) error {
 	// Ставим первый — "set" всегда перезаписывает текущий список DNS.
 	if err := runNetsh("interface", "ipv4", "set", "dnsservers", fmt.Sprintf("name=%s", iface), "source=static", fmt.Sprintf("address=%s", servers[0]), "register=primary", "validate=no"); err != nil {
 		return err
@@ -607,17 +631,30 @@ func setInterfaceDNS(iface string, servers []string) error {
 // restoreInterfaceDNS restores both the server list and its original source.
 // In particular, an originally DHCP configuration always goes back to DHCP,
 // even when a temporary gateway fallback was used during captive mode.
+// Uses in-process SetInterfaceDnsSettings so WM_ENDSESSION shutdown never
+// fails with netsh.exe STATUS_DLL_INIT_FAILED (0xc0000142).
 func restoreInterfaceDNS(iface string, orig interfaceDNSConfig) error {
+	if orig.source != "dhcp" && orig.source != "static" {
+		return fmt.Errorf("unknown original DNS source %q", orig.source)
+	}
+	if orig.source == "static" && len(orig.servers) == 0 {
+		return fmt.Errorf("original static DNS list is empty")
+	}
+	err := setInterfaceDNSNativeFn(iface, orig)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, errNativeDNSUnsupported) {
+		return err
+	}
+	return restoreInterfaceDNSNetshFn(iface, orig)
+}
+
+func restoreInterfaceDNSNetsh(iface string, orig interfaceDNSConfig) error {
 	if orig.source == "dhcp" {
 		return runNetsh("interface", "ipv4", "set", "dnsservers", fmt.Sprintf("name=%s", iface), "source=dhcp", "validate=no")
 	}
-	if orig.source != "static" {
-		return fmt.Errorf("unknown original DNS source %q", orig.source)
-	}
-	if len(orig.servers) == 0 {
-		return fmt.Errorf("original static DNS list is empty")
-	}
-	return setInterfaceDNS(iface, orig.servers)
+	return setInterfaceDNSNetshFn(iface, orig.servers)
 }
 
 // loopbackOnlyDNS identifies our own static 127.0.0.1 override. It must never

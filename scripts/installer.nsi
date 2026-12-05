@@ -118,9 +118,14 @@ SectionEnd
 
 Section "Uninstall"
   !insertmacro StopApp
-  DetailPrint "Убираю задачу, ярлыки, PATH и автозапуск…"
+  DetailPrint "Возвращаю DNS и убираю задачи, ярлыки, PATH и автозапуск…"
   nsExec::ExecToLog /TIMEOUT=120000 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\install.ps1" -Uninstall -KeepFiles -InstallDir "$INSTDIR"'
   Pop $0
+  ${If} $0 != "0"
+    MessageBox MB_ICONSTOP "Не удалось вернуть настройки DNS или снять задачи (код $0). Удаление прервано, чтобы сохранить инструмент восстановления. Подробности — в %TEMP%\wdtt-install.log." /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
 
   Delete "$INSTDIR\cli\wdtt.exe"
   Delete "$INSTDIR\cli\wdtt.exe.old-*"

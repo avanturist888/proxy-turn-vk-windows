@@ -41,8 +41,10 @@ const usage = `WDTT — управление туннелем из консол�
   wdtt logs [N]         последние N строк лога сессии (по умолчанию 40)
   wdtt show             показать окно
   wdtt restart          перезапустить приложение (если зависло) и подключиться
-  wdtt restore-dns      вернуть DNS адаптеров, если приложение завершилось аварийно
-                        и оставило 127.0.0.1 (нужны права администратора)
+  wdtt restore-dns [--backup-only]
+                        вернуть DNS адаптеров, если приложение завершилось аварийно
+                        и оставило 127.0.0.1 (нужны права администратора;
+                        --backup-only восстанавливает только по сохранённой копии)
 
 Сервер можно назвать именем профиля или адресом (203.0.113.10).
 
@@ -82,7 +84,7 @@ func main() {
 	case "restart":
 		code = cmdRestart(arg)
 	case "restore-dns":
-		code = cmdRestoreDNS()
+		code = cmdRestoreDNS(args)
 	case "help", "-h", "--help", "/?":
 		fmt.Print(usage)
 	default:
@@ -538,27 +540,53 @@ func cmdRestart(profile string) int {
 
 // Подменяются в тестах, чтобы не трогать живые адаптеры и мьютекс приложения.
 var (
-	restoreStaleDNS = core.RestoreStaleDNSBackupWithFallback
-	lockDNS         = control.LockDNS
+	restoreStaleDNS           = core.RestoreStaleDNSBackupWithFallback
+	restoreStaleDNSBackupOnly = core.RestoreStaleDNSBackup
+	lockDNS                   = control.LockDNS
 )
 
 // cmdRestoreDNS возвращает DNS адаптеров, оставленный аварийно завершившимся
 // процессом. Право менять DNS делится с приложением через системный мьютекс:
-// если приложение запущено (мьютекс занят), DNS возвращает оно само по
-// запросу через канал управления и только при отключённом туннеле. Иначе
-// консоль держит мьютекс, пока восстанавливает DNS сама.
-func cmdRestoreDNS() int {
+// если приложение запущено (мьютекс занят), в ручном режиме DNS возвращает оно
+// само по запросу через канал управления и только при отключённом туннеле.
+// С флагом --backup-only (задача при запуске Windows и деинсталляция) откат
+// идёт строго по сохранённой резервной копии, не трогая чужие 127.0.0.1-резолверы.
+func cmdRestoreDNS(args []string) int {
+	backupOnly := false
+	switch len(args) {
+	case 0:
+	case 1:
+		if strings.EqualFold(args[0], "--backup-only") {
+			backupOnly = true
+		} else {
+			fmt.Printf("Неизвестный параметр restore-dns: %q (поддерживается --backup-only).\n", args[0])
+			return 2
+		}
+	default:
+		fmt.Println("Лишние параметры restore-dns (поддерживается только --backup-only).")
+		return 2
+	}
+
 	unlock, err := lockDNS(0)
 	switch {
 	case err == nil:
 		defer unlock()
 	case errors.Is(err, control.ErrDNSLockBusy):
+		if backupOnly {
+			fmt.Println("Приложение WDTT уже запущено — восстановление по резервной копии не требуется.")
+			return 0
+		}
 		return restoreDNSViaApp()
 	default:
 		fmt.Println("Не удалось проверить, запущено ли приложение WDTT — DNS не трогаю:", err)
 		return 1
 	}
-	restored, err := restoreStaleDNS()
+	var restored []string
+	if backupOnly {
+		restored, err = restoreStaleDNSBackupOnly()
+	} else {
+		restored, err = restoreStaleDNS()
+	}
 	printRestoredDNS(restored)
 	if err != nil {
 		fmt.Println("Не удалось вернуть DNS:", err)

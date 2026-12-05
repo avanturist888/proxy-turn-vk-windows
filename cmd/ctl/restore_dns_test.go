@@ -18,17 +18,22 @@ import (
 // и канал установленного приложения не затрагиваются. appHoldsLock — мьютекс
 // DNS занят запущенным приложением.
 type restoreDNSEnv struct {
-	calls    int // локальных восстановлений
-	unlocked int
+	calls           int // локальных восстановлений (with fallback)
+	backupOnlyCalls int // локальных восстановлений (--backup-only)
+	unlocked        int
 }
 
 func restoreDNSTestEnv(t *testing.T, appHoldsLock bool, restoreErr error) *restoreDNSEnv {
 	t.Helper()
 	t.Setenv("WDTT_PIPE", fmt.Sprintf(`\\.\pipe\wdtt-ctl-restore-dns-test-%d`, time.Now().UnixNano()))
 	env := &restoreDNSEnv{}
-	oldRestore, oldLock := restoreStaleDNS, lockDNS
+	oldRestore, oldBackupOnly, oldLock := restoreStaleDNS, restoreStaleDNSBackupOnly, lockDNS
 	restoreStaleDNS = func() ([]string, error) {
 		env.calls++
+		return nil, restoreErr
+	}
+	restoreStaleDNSBackupOnly = func() ([]string, error) {
+		env.backupOnlyCalls++
 		return nil, restoreErr
 	}
 	lockDNS = func(time.Duration) (func(), error) {
@@ -36,13 +41,15 @@ func restoreDNSTestEnv(t *testing.T, appHoldsLock bool, restoreErr error) *resto
 			return nil, control.ErrDNSLockBusy
 		}
 		return func() {
-			if env.calls == 0 {
+			if env.calls == 0 && env.backupOnlyCalls == 0 {
 				t.Error("мьютекс освобождён до восстановления")
 			}
 			env.unlocked++
 		}, nil
 	}
-	t.Cleanup(func() { restoreStaleDNS, lockDNS = oldRestore, oldLock })
+	t.Cleanup(func() {
+		restoreStaleDNS, restoreStaleDNSBackupOnly, lockDNS = oldRestore, oldBackupOnly, oldLock
+	})
 	return env
 }
 
@@ -103,15 +110,45 @@ func serveApp(t *testing.T, resp control.Response) func() int {
 // Приложение не запущено: консоль держит мьютекс и восстанавливает сама.
 func TestRestoreDNSWhenAppNotRunning(t *testing.T) {
 	env := restoreDNSTestEnv(t, false, nil)
-	if code := cmdRestoreDNS(); code != 0 || env.calls != 1 || env.unlocked != 1 {
-		t.Fatalf("код %d, вызовов %d, освобождений %d", code, env.calls, env.unlocked)
+	if code := cmdRestoreDNS(nil); code != 0 || env.calls != 1 || env.backupOnlyCalls != 0 || env.unlocked != 1 {
+		t.Fatalf("код %d, вызовов %d/%d, освобождений %d", code, env.calls, env.backupOnlyCalls, env.unlocked)
 	}
 }
 
 func TestRestoreDNSReportsFailure(t *testing.T) {
 	env := restoreDNSTestEnv(t, false, errors.New("netsh failed"))
-	if code := cmdRestoreDNS(); code == 0 || env.calls != 1 || env.unlocked != 1 {
+	if code := cmdRestoreDNS(nil); code == 0 || env.calls != 1 || env.unlocked != 1 {
 		t.Fatalf("код %d, вызовов %d, освобождений %d", code, env.calls, env.unlocked)
+	}
+}
+
+// --backup-only: восстанавливает строго по резервной копии, не трогая fallback.
+func TestRestoreDNSBackupOnlyWhenAppNotRunning(t *testing.T) {
+	env := restoreDNSTestEnv(t, false, nil)
+	if code := cmdRestoreDNS([]string{"--backup-only"}); code != 0 || env.backupOnlyCalls != 1 || env.calls != 0 || env.unlocked != 1 {
+		t.Fatalf("код %d, вызовов %d/%d, освобождений %d", code, env.calls, env.backupOnlyCalls, env.unlocked)
+	}
+}
+
+func TestRestoreDNSBackupOnlyReportsFailure(t *testing.T) {
+	env := restoreDNSTestEnv(t, false, errors.New("restore failed"))
+	if code := cmdRestoreDNS([]string{"--backup-only"}); code == 0 || env.backupOnlyCalls != 1 || env.calls != 0 || env.unlocked != 1 {
+		t.Fatalf("код %d, вызовов %d/%d, освобождений %d", code, env.calls, env.backupOnlyCalls, env.unlocked)
+	}
+}
+
+// --backup-only при запущенном приложении: не дёргает IPC/fallback и не падает.
+func TestRestoreDNSBackupOnlySkipsWhenAppRunning(t *testing.T) {
+	env := restoreDNSTestEnv(t, true, nil)
+	if code := cmdRestoreDNS([]string{"--backup-only"}); code != 0 || env.calls != 0 || env.backupOnlyCalls != 0 {
+		t.Fatalf("код %d, вызовов %d/%d", code, env.calls, env.backupOnlyCalls)
+	}
+}
+
+func TestRestoreDNSUnknownArg(t *testing.T) {
+	env := restoreDNSTestEnv(t, false, nil)
+	if code := cmdRestoreDNS([]string{"--bogus"}); code != 2 || env.calls != 0 || env.backupOnlyCalls != 0 {
+		t.Fatalf("код %d, вызовов %d/%d", code, env.calls, env.backupOnlyCalls)
 	}
 }
 
@@ -119,7 +156,7 @@ func TestRestoreDNSReportsFailure(t *testing.T) {
 func TestRestoreDNSDelegatedToRunningApp(t *testing.T) {
 	env := restoreDNSTestEnv(t, true, nil)
 	served := serveApp(t, control.Response{OK: true, Message: "DNS возвращён: Wi-Fi"})
-	if code := cmdRestoreDNS(); code != 0 || served() != 1 || env.calls != 0 {
+	if code := cmdRestoreDNS(nil); code != 0 || served() != 1 || env.calls != 0 {
 		t.Fatalf("код %d, запросов к приложению %d, локальных вызовов %d", code, served(), env.calls)
 	}
 }
@@ -128,7 +165,7 @@ func TestRestoreDNSDelegatedToRunningApp(t *testing.T) {
 func TestRestoreDNSRunningAppRefuses(t *testing.T) {
 	env := restoreDNSTestEnv(t, true, nil)
 	served := serveApp(t, control.Response{Error: "туннель активен"})
-	if code := cmdRestoreDNS(); code == 0 || served() != 1 || env.calls != 0 {
+	if code := cmdRestoreDNS(nil); code == 0 || served() != 1 || env.calls != 0 {
 		t.Fatalf("код %d, запросов к приложению %d, локальных вызовов %d", code, served(), env.calls)
 	}
 }
@@ -137,7 +174,7 @@ func TestRestoreDNSRunningAppRefuses(t *testing.T) {
 // приложение работает — DNS не трогаем.
 func TestRestoreDNSRefusesWhenAppUnreachable(t *testing.T) {
 	env := restoreDNSTestEnv(t, true, nil)
-	if code := cmdRestoreDNS(); code == 0 || env.calls != 0 {
+	if code := cmdRestoreDNS(nil); code == 0 || env.calls != 0 {
 		t.Fatalf("код %d, локальных вызовов %d", code, env.calls)
 	}
 }
@@ -146,7 +183,7 @@ func TestRestoreDNSRefusesWhenAppUnreachable(t *testing.T) {
 func TestRestoreDNSRefusesBrokenApp(t *testing.T) {
 	env := restoreDNSTestEnv(t, true, nil)
 	served := serveOnce(t, "not json")
-	if code := cmdRestoreDNS(); code == 0 || served() != 1 || env.calls != 0 {
+	if code := cmdRestoreDNS(nil); code == 0 || served() != 1 || env.calls != 0 {
 		t.Fatalf("код %d, запросов к приложению %d, локальных вызовов %d", code, served(), env.calls)
 	}
 }
@@ -154,7 +191,7 @@ func TestRestoreDNSRefusesBrokenApp(t *testing.T) {
 func TestRestoreDNSLockError(t *testing.T) {
 	env := restoreDNSTestEnv(t, false, nil)
 	lockDNS = func(time.Duration) (func(), error) { return nil, errors.New("access denied") }
-	if code := cmdRestoreDNS(); code == 0 || env.calls != 0 {
+	if code := cmdRestoreDNS(nil); code == 0 || env.calls != 0 {
 		t.Fatalf("код %d, локальных вызовов %d", code, env.calls)
 	}
 }
