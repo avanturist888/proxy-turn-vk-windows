@@ -8,6 +8,7 @@ import (
 	"log"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -55,18 +56,20 @@ func SolveCaptchaWebView(mode, redirectURI, sessionToken string) (string, error)
 		timeout = 120 * time.Second
 	}
 
-	// Создаём окно (скрытое для auto, видимое для manual)
+	// Создаём окно (скрытое для auto, видимое для manual); WS_OVERLAPPEDWINDOW
+	// даёт возможность растянуть/развернуть, а размер масштабируется по DPI.
 	hwnd := win.CreateWindowEx(
-		win.WS_EX_TOOLWINDOW,
+		0,
 		className,
 		syscall.StringToUTF16Ptr("WDTT Captcha"),
-		win.WS_OVERLAPPED|win.WS_CAPTION|win.WS_SYSMENU,
+		win.WS_OVERLAPPEDWINDOW,
 		win.CW_USEDEFAULT, win.CW_USEDEFAULT, 900, 750,
 		0, 0, hInst, nil,
 	)
 	if hwnd == 0 {
 		return "", fmt.Errorf("CreateWindowEx failed")
 	}
+	resizeAndCenterWindow(hwnd, 900, 750)
 	defer win.DestroyWindow(hwnd)
 
 	chrome := edge.NewChromium()
@@ -74,10 +77,21 @@ func SolveCaptchaWebView(mode, redirectURI, sessionToken string) (string, error)
 		log.Printf("[CAPTCHA WV] Chromium error: %v", err)
 	})
 	*(*uintptr)(unsafe.Pointer(chrome)) = uintptr(hwnd)
+	var webview *edge.ICoreWebView2
 	defer func() {
-		*(*uintptr)(unsafe.Pointer(chrome)) = 0
+		unregisterCaptchaCtrl(hwnd)
 		chrome.MessageCallback = nil
+		chrome.ShuttingDown()
+		if ctrl := chrome.GetController(); ctrl != nil {
+			closeWebViewController(ctrl)
+			ctrl.Release()
+		}
+		if webview != nil {
+			webview.Release()
+		}
+		*(*uintptr)(unsafe.Pointer(chrome)) = 0
 		chrome.SetErrorCallback(nil)
+		runtime.KeepAlive(chrome)
 	}()
 
 	resultCh := make(chan captchaResult, 1)
@@ -105,25 +119,27 @@ func SolveCaptchaWebView(mode, redirectURI, sessionToken string) (string, error)
 	}
 
 	ctrl := chrome.GetController()
-	webview, err := ctrl.GetCoreWebView2()
+	registerCaptchaCtrl(hwnd, ctrl)
+	syncWebViewBounds(hwnd, ctrl)
+	wv, err := ctrl.GetCoreWebView2()
 	if err != nil {
 		return "", fmt.Errorf("GetCoreWebView2: %w", err)
 	}
+	webview = wv
 
-	settings, err := webview.GetSettings()
-	if err == nil {
+	if settings, err := webview.GetSettings(); err == nil && settings != nil {
 		settings.PutAreDevToolsEnabled(false)
 		settings.PutAreDefaultContextMenusEnabled(false)
+		settings.Release()
 	}
 	if isManual {
 		ctrl.PutIsVisible(true)
 		win.ShowWindow(hwnd, win.SW_SHOW)
 		win.SetForegroundWindow(hwnd)
+		syncWebViewBounds(hwnd, ctrl)
 	} else {
 		ctrl.PutIsVisible(false)
 	}
-	bounds := edge.Rect{Left: 0, Top: 0, Right: 900, Bottom: 750}
-	ctrl.PutBounds(bounds)
 
 	// JS interceptor
 	interceptorJS := `
@@ -271,18 +287,53 @@ func (h *captchaEnvHandler) EnvironmentCompleted(errorCode webviewloader.HRESULT
 		h.result <- captchaResult{err: fmt.Errorf("env creation failed: hr=%d", errorCode)}
 		return webviewloader.HRESULT(windows.S_OK)
 	}
-	createdEnvironment.AddRef()
 	envEdge := (*edge.ICoreWebView2Environment)(unsafe.Pointer(createdEnvironment))
 	h.chrome.EnvironmentCompleted(0, envEdge)
 	return webviewloader.HRESULT(windows.S_OK)
 }
 
+var (
+	captchaCtrlsMu sync.Mutex
+	captchaCtrls   = map[win.HWND]*edge.ICoreWebView2Controller{}
+)
+
+func registerCaptchaCtrl(hwnd win.HWND, ctrl *edge.ICoreWebView2Controller) {
+	captchaCtrlsMu.Lock()
+	captchaCtrls[hwnd] = ctrl
+	captchaCtrlsMu.Unlock()
+}
+
+func lookupCaptchaCtrl(hwnd win.HWND) *edge.ICoreWebView2Controller {
+	captchaCtrlsMu.Lock()
+	ctrl := captchaCtrls[hwnd]
+	captchaCtrlsMu.Unlock()
+	return ctrl
+}
+
+func unregisterCaptchaCtrl(hwnd win.HWND) {
+	captchaCtrlsMu.Lock()
+	delete(captchaCtrls, hwnd)
+	captchaCtrlsMu.Unlock()
+}
+
 func captchaWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
+	case win.WM_SIZE:
+		if ctrl := lookupCaptchaCtrl(hwnd); ctrl != nil {
+			syncWebViewBounds(hwnd, ctrl)
+		}
+		return 0
+	case wmDpiChanged:
+		if ctrl := lookupCaptchaCtrl(hwnd); ctrl != nil {
+			handleWebViewDpiChanged(hwnd, wParam, lParam, 900, 750, ctrl)
+		}
+		return 0
 	case win.WM_CLOSE:
+		unregisterCaptchaCtrl(hwnd)
 		win.DestroyWindow(hwnd)
 		return 0
 	case win.WM_DESTROY:
+		unregisterCaptchaCtrl(hwnd)
 		win.PostQuitMessage(0)
 		return 0
 	}

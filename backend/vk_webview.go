@@ -182,7 +182,9 @@ type vkWebSession struct {
 	onInteractive func()
 
 	hwnd           win.HWND
+	ctrl           atomic.Pointer[edge.ICoreWebView2Controller]
 	closeRequested atomic.Bool // WM_CLOSE: пользователь закрыл окно или CancelVkOAuth
+	sizedOnce      bool
 
 	navs        chan string           // адреса из NavigationStarting
 	turn        chan turnCredsPayload // креды из перехватчика страницы
@@ -257,16 +259,20 @@ func (s *vkWebSession) run(ctx context.Context) (turnCredsPayload, error) {
 	defer vkActiveSession.CompareAndSwap(s, nil)
 
 	// Окно создаётся скрытым (без WS_VISIBLE): тихий путь не мелькает.
+	// WS_OVERLAPPEDWINDOW позволяет растягивать и разворачивать окно;
+	// стартовый размер масштабируется по DPI монитора (PerMonitorV2).
 	s.hwnd = win.CreateWindowEx(
-		win.WS_EX_DLGMODALFRAME, className,
+		0, className,
 		syscall.StringToUTF16Ptr("VK Авторизация"),
-		win.WS_OVERLAPPED|win.WS_CAPTION|win.WS_SYSMENU|win.WS_MINIMIZEBOX,
+		win.WS_OVERLAPPEDWINDOW,
 		win.CW_USEDEFAULT, win.CW_USEDEFAULT, vkWindowWidth, vkWindowHeight,
 		0, 0, hInst, nil,
 	)
 	if s.hwnd == 0 {
 		return none, fmt.Errorf("CreateWindowEx failed")
 	}
+	resizeAndCenterWindow(s.hwnd, vkWindowWidth, vkWindowHeight)
+	s.sizedOnce = true
 	defer win.DestroyWindow(s.hwnd)
 	vkAuth.setWindowHWND(s.hwnd)
 	defer vkAuth.setWindowHWND(0)
@@ -285,10 +291,12 @@ func (s *vkWebSession) run(ctx context.Context) (turnCredsPayload, error) {
 	// Порядок закрытия: ShuttingDown → Close контроллера → освобождение
 	// нашей COM-ссылки webview → окно (DestroyWindow, defer выше).
 	defer func() {
+		s.ctrl.Store(nil)
 		chrome.MessageCallback = nil
 		chrome.ShuttingDown()
 		if ctrl := chrome.GetController(); ctrl != nil {
 			closeWebViewController(ctrl)
+			ctrl.Release()
 		}
 		if webview != nil {
 			webview.Release()
@@ -319,6 +327,7 @@ func (s *vkWebSession) run(ctx context.Context) (turnCredsPayload, error) {
 	}
 
 	ctrl := chrome.GetController()
+	s.ctrl.Store(ctrl)
 	wv, err := ctrl.GetCoreWebView2()
 	if err != nil {
 		return none, fmt.Errorf("GetCoreWebView2: %w", err)
@@ -329,9 +338,7 @@ func (s *vkWebSession) run(ctx context.Context) (turnCredsPayload, error) {
 		settings.PutAreDefaultContextMenusEnabled(false)
 		settings.Release()
 	}
-	var rc win.RECT
-	win.GetClientRect(s.hwnd, &rc)
-	ctrl.PutBounds(edge.Rect{Left: 0, Top: 0, Right: rc.Right - rc.Left, Bottom: rc.Bottom - rc.Top})
+	syncWebViewBounds(s.hwnd, ctrl)
 	ctrl.PutIsVisible(true)
 
 	addNavStarting(webview)
@@ -477,9 +484,15 @@ func (s *vkWebSession) pump(ctx context.Context) error {
 }
 
 func (s *vkWebSession) show() {
-	centerWindow(s.hwnd)
+	if !s.sizedOnce {
+		resizeAndCenterWindow(s.hwnd, vkWindowWidth, vkWindowHeight)
+		s.sizedOnce = true
+	} else {
+		centerWindow(s.hwnd)
+	}
 	win.ShowWindow(s.hwnd, win.SW_SHOW)
 	win.SetForegroundWindow(s.hwnd)
+	syncWebViewBounds(s.hwnd, s.ctrl.Load())
 }
 
 // parseTurnMessage разбирает сообщение перехватчика {"turndata": base64(JSON)}.
@@ -532,18 +545,188 @@ func isDeadCallCode(code int) bool {
 	return code == 951 || code == 954 || (code >= 9000 && code <= 9999 && code != 9005)
 }
 
+var (
+	user32DpiDLL        = windows.NewLazySystemDLL("user32.dll")
+	kernel32MemDLL      = windows.NewLazySystemDLL("kernel32.dll")
+	procGetDpiWin       = user32DpiDLL.NewProc("GetDpiForWindow")
+	procGetDpiSys       = user32DpiDLL.NewProc("GetDpiForSystem")
+	procMonitorFromRect = user32DpiDLL.NewProc("MonitorFromRect")
+	procRtlMoveMemory   = kernel32MemDLL.NewProc("RtlMoveMemory")
+)
+
+const wmDpiChanged = 0x02E0
+
+func windowDPI(hwnd win.HWND) int32 {
+	if hwnd != 0 && procGetDpiWin.Find() == nil {
+		if d, _, _ := procGetDpiWin.Call(uintptr(hwnd)); d >= 96 {
+			return int32(d)
+		}
+	}
+	if procGetDpiSys.Find() == nil {
+		if d, _, _ := procGetDpiSys.Call(); d >= 96 {
+			return int32(d)
+		}
+	}
+	return 96
+}
+
+func monitorWorkArea(hwnd win.HWND) win.RECT {
+	if hm := win.MonitorFromWindow(hwnd, win.MONITOR_DEFAULTTONEAREST); hm != 0 {
+		var mi win.MONITORINFO
+		mi.CbSize = uint32(unsafe.Sizeof(mi))
+		if win.GetMonitorInfo(hm, &mi) {
+			return mi.RcWork
+		}
+	}
+	return win.RECT{
+		Right:  win.GetSystemMetrics(win.SM_CXSCREEN),
+		Bottom: win.GetSystemMetrics(win.SM_CYSCREEN),
+	}
+}
+
+// clampScaledWindowSize scales logical 96-DPI dimensions to the monitor's DPI
+// and clamps to 90% of the monitor work area so WebView2 gets a full usable
+// CSS viewport on 4K HiDPI displays without overflowing small screens.
+func clampScaledWindowSize(logicalW, logicalH, dpi, workW, workH int32) (int32, int32) {
+	if dpi < 96 {
+		dpi = 96
+	}
+	w := logicalW * dpi / 96
+	h := logicalH * dpi / 96
+	if maxW := workW * 90 / 100; maxW > 0 && w > maxW {
+		w = maxW
+	}
+	if maxH := workH * 90 / 100; maxH > 0 && h > maxH {
+		h = maxH
+	}
+	if w < 320 {
+		w = 320
+	}
+	if h < 240 {
+		h = 240
+	}
+	return w, h
+}
+
+func resizeAndCenterWindow(hwnd win.HWND, logicalW, logicalH int32) {
+	work := monitorWorkArea(hwnd)
+	workW := work.Right - work.Left
+	workH := work.Bottom - work.Top
+	w, h := clampScaledWindowSize(logicalW, logicalH, windowDPI(hwnd), workW, workH)
+	x := work.Left + (workW-w)/2
+	y := work.Top + (workH-h)/2
+	win.MoveWindow(hwnd, x, y, w, h, true)
+}
+
 func centerWindow(hwnd win.HWND) {
 	var r win.RECT
 	win.GetWindowRect(hwnd, &r)
 	w := r.Right - r.Left
 	h := r.Bottom - r.Top
-	sw := win.GetSystemMetrics(win.SM_CXSCREEN)
-	sh := win.GetSystemMetrics(win.SM_CYSCREEN)
-	win.MoveWindow(hwnd, (sw-w)/2, (sh-h)/2, w, h, true)
+	work := monitorWorkArea(hwnd)
+	workW := work.Right - work.Left
+	workH := work.Bottom - work.Top
+	x := work.Left + (workW-w)/2
+	y := work.Top + (workH-h)/2
+	win.MoveWindow(hwnd, x, y, w, h, true)
+}
+
+func syncWebViewBounds(hwnd win.HWND, ctrl *edge.ICoreWebView2Controller) {
+	if hwnd == 0 || ctrl == nil {
+		return
+	}
+	var rc win.RECT
+	win.GetClientRect(hwnd, &rc)
+	if rc.Right > rc.Left && rc.Bottom > rc.Top {
+		ctrl.PutBounds(edge.Rect{Left: 0, Top: 0, Right: rc.Right - rc.Left, Bottom: rc.Bottom - rc.Top})
+	}
+}
+
+// clampRectToWorkArea keeps a WM_DPICHANGED suggested rect (preserving any
+// user-chosen resize) inside the target monitor's work area.
+func clampRectToWorkArea(r, work win.RECT) win.RECT {
+	workW := work.Right - work.Left
+	workH := work.Bottom - work.Top
+	w := r.Right - r.Left
+	h := r.Bottom - r.Top
+	if workW > 0 && w > workW {
+		w = workW
+	}
+	if workH > 0 && h > workH {
+		h = workH
+	}
+	if w < 320 {
+		w = 320
+	}
+	if h < 240 {
+		h = 240
+	}
+	x, y := r.Left, r.Top
+	if workW > 0 {
+		if x+w > work.Right {
+			x = work.Right - w
+		}
+		if x < work.Left {
+			x = work.Left
+		}
+	}
+	if workH > 0 {
+		if y+h > work.Bottom {
+			y = work.Bottom - h
+		}
+		if y < work.Top {
+			y = work.Top
+		}
+	}
+	return win.RECT{Left: x, Top: y, Right: x + w, Bottom: y + h}
+}
+
+func monitorWorkAreaForRect(r *win.RECT, fallbackHwnd win.HWND) win.RECT {
+	if r != nil && procMonitorFromRect.Find() == nil {
+		if hm, _, _ := procMonitorFromRect.Call(uintptr(unsafe.Pointer(r)), uintptr(win.MONITOR_DEFAULTTONEAREST)); hm != 0 {
+			var mi win.MONITORINFO
+			mi.CbSize = uint32(unsafe.Sizeof(mi))
+			if win.GetMonitorInfo(win.HMONITOR(hm), &mi) {
+				return mi.RcWork
+			}
+		}
+	}
+	return monitorWorkArea(fallbackHwnd)
+}
+
+func handleWebViewDpiChanged(hwnd win.HWND, wParam, lParam uintptr, logicalW, logicalH int32, ctrl *edge.ICoreWebView2Controller) {
+	if lParam != 0 && procRtlMoveMemory.Find() == nil {
+		var suggested win.RECT
+		procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&suggested)), lParam, unsafe.Sizeof(suggested))
+		clamped := clampRectToWorkArea(suggested, monitorWorkAreaForRect(&suggested, hwnd))
+		win.SetWindowPos(hwnd, 0,
+			clamped.Left, clamped.Top,
+			clamped.Right-clamped.Left, clamped.Bottom-clamped.Top,
+			win.SWP_NOZORDER|win.SWP_NOACTIVATE,
+		)
+		syncWebViewBounds(hwnd, ctrl)
+		return
+	}
+	work := monitorWorkArea(hwnd)
+	dpi := int32((wParam >> 16) & 0xffff)
+	w, h := clampScaledWindowSize(logicalW, logicalH, dpi, work.Right-work.Left, work.Bottom-work.Top)
+	win.SetWindowPos(hwnd, 0, 0, 0, w, h, win.SWP_NOMOVE|win.SWP_NOZORDER|win.SWP_NOACTIVATE)
+	syncWebViewBounds(hwnd, ctrl)
 }
 
 func vkWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
-	if msg == win.WM_CLOSE {
+	switch msg {
+	case win.WM_SIZE:
+		if s := vkActiveSession.Load(); s != nil && s.hwnd == hwnd {
+			syncWebViewBounds(hwnd, s.ctrl.Load())
+		}
+		return 0
+	case wmDpiChanged:
+		if s := vkActiveSession.Load(); s != nil && s.hwnd == hwnd {
+			handleWebViewDpiChanged(hwnd, wParam, lParam, vkWindowWidth, vkWindowHeight, s.ctrl.Load())
+		}
+		return 0
+	case win.WM_CLOSE:
 		// Окно уничтожает цикл сессии после закрытия WebView2.
 		if s := vkActiveSession.Load(); s != nil && s.hwnd == hwnd {
 			s.closeRequested.Store(true)

@@ -13,6 +13,9 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/lxn/win"
+	"github.com/wailsapp/go-webview2/pkg/edge"
+
 	"wg-turn-client/core"
 )
 
@@ -512,5 +515,61 @@ func TestVkWebViewLifecycleSmoke(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("run %d: expected deadline after clean wait, got %v", i, err)
 		}
+	}
+}
+
+func TestClampScaledWindowSize(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		lw, lh, dpi, ww, wh int32
+		wantW, wantH        int32
+	}{
+		{"100% 1080p", 800, 700, 96, 1920, 1040, 800, 700},
+		{"200% 4K", 800, 700, 192, 3840, 2100, 1600, 1400},
+		{"250% 4K", 800, 700, 240, 3840, 2100, 2000, 1750},
+		{"150% small laptop clamped", 800, 700, 144, 1366, 728, 1200, 655},
+		{"zero dpi fallback", 800, 700, 0, 1920, 1040, 800, 700},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotW, gotH := clampScaledWindowSize(tc.lw, tc.lh, tc.dpi, tc.ww, tc.wh)
+			if gotW != tc.wantW || gotH != tc.wantH {
+				t.Fatalf("got (%d,%d), want (%d,%d)", gotW, gotH, tc.wantW, tc.wantH)
+			}
+		})
+	}
+}
+
+func TestClampRectToWorkArea(t *testing.T) {
+	work := win.RECT{Left: 0, Top: 0, Right: 1920, Bottom: 1040}
+	// User-resized window fitting inside target monitor keeps its exact size & position.
+	r := win.RECT{Left: 100, Top: 80, Right: 1300, Bottom: 980}
+	if got := clampRectToWorkArea(r, work); got != r {
+		t.Fatalf("fitting rect mutated: got %+v, want %+v", got, r)
+	}
+	// Oversized suggested rect is clamped to work area bounds.
+	big := win.RECT{Left: 500, Top: 200, Right: 2800, Bottom: 1600}
+	got := clampRectToWorkArea(big, work)
+	if got.Left < work.Left || got.Top < work.Top || got.Right > work.Right || got.Bottom > work.Bottom {
+		t.Fatalf("clamped rect escaped work area: %+v", got)
+	}
+	if got.Right-got.Left != 1920 || got.Bottom-got.Top != 1040 {
+		t.Fatalf("clamped size = %dx%d, want 1920x1040", got.Right-got.Left, got.Bottom-got.Top)
+	}
+}
+
+func TestCaptchaCtrlRegistryIsolatedPerHWND(t *testing.T) {
+	h1, h2 := win.HWND(0x1001), win.HWND(0x1002)
+	c1, c2 := new(edge.ICoreWebView2Controller), new(edge.ICoreWebView2Controller)
+	registerCaptchaCtrl(h1, c1)
+	registerCaptchaCtrl(h2, c2)
+	defer unregisterCaptchaCtrl(h1)
+	defer unregisterCaptchaCtrl(h2)
+
+	unregisterCaptchaCtrl(h1)
+	if lookupCaptchaCtrl(h1) != nil {
+		t.Fatal("h1 still registered after unregister")
+	}
+	if lookupCaptchaCtrl(h2) != c2 {
+		t.Fatal("unregistering h1 broke h2 registration")
 	}
 }
