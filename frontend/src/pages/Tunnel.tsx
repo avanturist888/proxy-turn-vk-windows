@@ -28,7 +28,7 @@ import { tunnelStore } from '../lib/stores/tunnelStore';
 import { toastStore } from '../lib/stores/toastStore';
 import { wdttLinkStore } from '../lib/utils/wdttLink';
 import { stripVkUrl } from '../lib/utils/qwdttParser';
-import { ListProfilesMap, GetLastSelectedProfile, TakeConnectRequest, SaveProfile, Connect as WailsConnect, Disconnect as WailsDisconnect, ForceDisconnect, GetVkAuthMode, GetExcludeDomains, ListSubscriptions, UpdateSubscription, DeleteSubscription, OpenSubscriptionFolder, GetSubscriptionProfiles } from '../../wailsjs/go/backend/App';
+import { ListProfilesMap, GetLastSelectedProfile, TakeConnectRequest, SaveProfile, Connect as WailsConnect, Disconnect as WailsDisconnect, ForceDisconnect, GetVkAuthMode, GetObfsMode, GetExcludeDomains, ListSubscriptions, UpdateSubscription, DeleteSubscription, OpenSubscriptionFolder, GetSubscriptionProfiles } from '../../wailsjs/go/backend/App';
 import { EventsOn } from '../../wailsjs/runtime/runtime';
 import type { Server, TunnelState, AppSettings, Subscription } from '../lib/types';
 import type { backend } from '../../wailsjs/go/models';
@@ -51,12 +51,19 @@ let startupSelection: Promise<void> | null = null;
 export default function Tunnel() {
   const navigate = useNavigate();
   const [servers, setServers] = useState<Server[]>(() => serverStore.getAll());
+  const [vkAuthMode, setVkAuthMode] = useState<string>('anonymous');
   const [selectedId, setSelectedId] = useState<string | null>(() => {
     const all = serverStore.getAll();
     const saved = selectionStore.get();
     if (saved && all.some(s => s.id === saved)) return saved;
     return all[0]?.id ?? null;
   });
+
+  useEffect(() => {
+    GetVkAuthMode().then(mode => {
+      if (mode) setVkAuthMode(mode);
+    }).catch(() => {});
+  }, []);
 
   // Merge subscription profiles into local server store on mount.
   useEffect(() => {
@@ -237,9 +244,18 @@ export default function Tunnel() {
     const cur = sel ? (serverStore.getAll().find(s => s.id === sel.id) ?? sel) : null;
     if (!cur) return;
     const s = settingsStore.get();
+    // Режим VK — текущая настройка (её меняют в «Настройках»). В режиме VK Teams
+    // ссылки на звонки не требуются.
+    let currentVkAuthMode: string | undefined;
+    try {
+      currentVkAuthMode = await GetVkAuthMode();
+      if (currentVkAuthMode) setVkAuthMode(currentVkAuthMode);
+    } catch {
+      currentVkAuthMode = undefined; // пусто — бэкенд возьмёт свою текущую настройку
+    }
     const useGlobal = cur.useGlobalHashes;
     const filled = (useGlobal ? s.hashes : cur.hashes).map(h => stripVkUrl(h)).filter(Boolean);
-    if (filled.length === 0) {
+    if (currentVkAuthMode && currentVkAuthMode !== 'teams' && filled.length === 0) {
       toastStore.show(useGlobal
         ? 'Добавьте глобальные хеши или заполните хеши профиля'
         : 'Заполните хеши VK в настройках сервера', 3500);
@@ -248,13 +264,12 @@ export default function Tunnel() {
     tunnelStore.set('connecting');
     const dnsUpstream = resolveDnsUpstream(s);
     try {
-      // Режим VK — текущая настройка (её меняют в «Настройках»). Вход в
-      // аккаунт и TURN-креды бэкенд получает сам, окно VK — только если нужен вход.
-      let vkAuthMode: string | undefined;
+      let obfsMode: string = s.obfsMode || 'unified';
       try {
-        vkAuthMode = await GetVkAuthMode();
+        const persistedObfs = await GetObfsMode();
+        if (persistedObfs) obfsMode = persistedObfs;
       } catch {
-        vkAuthMode = undefined; // пусто — бэкенд возьмёт свою текущую настройку
+        // fallback to local settings
       }
       // Загружаем список доменных исключений для текущей сессии.
       // Список хранится на бэкенде в файле, грузим при каждом подключении
@@ -270,12 +285,12 @@ export default function Tunnel() {
       const params: backend.ConnectParams = {
         profile: cur.name,
         captchaMode: 'auto',
-        vkAuthMode,
+        vkAuthMode: currentVkAuthMode,
         workers: cur.power || 9,
         fingerprint: s.fingerprint,
         mtu: s.mtu || 1280,
         hashes: filled,
-        obfsMode: 'audio',
+        obfsMode,
         autoWG: s.autoWG,
         noDNSProxy: !s.dnsProxyEnabled,
         dnsUpstream: dnsUpstream.length > 0 ? dnsUpstream : undefined,
@@ -638,7 +653,9 @@ export default function Tunnel() {
           </button>
           {selected && (
             <div className="tn-hash-source">
-              {selected.useGlobalHashes ? 'источник: глобальные хеши' : 'источник: хеши профиля'}
+              {vkAuthMode === 'teams'
+                ? 'режим VK Teams: хеши не требуются'
+                : selected.useGlobalHashes ? 'источник: глобальные хеши' : 'источник: хеши профиля'}
             </div>
           )}
         </div>

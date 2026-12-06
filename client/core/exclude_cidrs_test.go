@@ -41,4 +41,20 @@ func TestExcludeCIDRsValidAndNoPublicDNS(t *testing.T) {
 			}
 		}
 	}
+
+	// VK Teams API (u.myteam.vmailru.net) and OK Calls (calls.okcdn.ru) must be excluded
+	// so credential refreshes go direct even while WireGuard is active.
+	for _, wantDirect := range []string{"178.237.20.123", "155.212.204.12"} {
+		ip := net.ParseIP(wantDirect)
+		matched := false
+		for _, ipNet := range nets {
+			if ipNet.Contains(ip) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Errorf("expected %s to be covered by vkExcludeCIDRs", wantDirect)
+		}
+	}
 }

@@ -229,6 +229,143 @@ func TestAccountWorkersPerHashPersistedInStore(t *testing.T) {
 	}
 }
 
+func TestTeamsAndObfsModePersistedAndPropagated(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	prevMode := core.GetVkAuthMode()
+	prevObfs := core.GetObfsMode()
+	t.Cleanup(func() {
+		core.SetVkAuthMode(prevMode)
+		core.SetObfsMode(prevObfs)
+		core.SetTeamsCacheFile("")
+	})
+
+	app := &App{store: NewStore()}
+	if got := app.GetObfsMode(); got != "unified" {
+		t.Fatalf("default ObfsMode = %q, want unified", got)
+	}
+	if got := app.SetVkAuthMode("teams"); got != "teams" {
+		t.Fatalf("SetVkAuthMode(teams) = %q", got)
+	}
+	if got, err := app.SetObfsMode("video"); err != nil || got != "video" {
+		t.Fatalf("SetObfsMode(video) = (%q, %v), want (video, nil)", got, err)
+	}
+
+	core.SetVkAuthMode("anonymous")
+	core.SetObfsMode("audio")
+	app2 := &App{store: NewStore()}
+	app2.restoreSettings()
+	if got := core.GetVkAuthMode(); got != "teams" {
+		t.Fatalf("restoreSettings VkAuthMode = %q, want teams", got)
+	}
+	if got := core.GetObfsMode(); got != "video" {
+		t.Fatalf("restoreSettings ObfsMode = %q, want video", got)
+	}
+
+	// Teams connect params with empty Hashes must NOT be treated as selectionOnly.
+	teamsParams := ConnectParams{Profile: "alpha", CaptchaMode: "auto", VkAuthMode: "teams", ObfsMode: "audio"}
+	if selectionOnly(teamsParams) {
+		t.Fatal("teams ConnectParams with empty Hashes must not be selectionOnly")
+	}
+	updated := withCurrentVkAuthMode(teamsParams)
+	if updated.VkAuthMode != "teams" || updated.ObfsMode != "video" {
+		t.Fatalf("withCurrentVkAuthMode = %+v, want teams + video", updated)
+	}
+}
+
+func TestSetObfsModeWriteFailurePreservesProcessValue(t *testing.T) {
+	// Place a regular file where APPDATA/wdtt directory should be created so
+	// Store.UpdateSettings fails deterministically.
+	blockerDir := t.TempDir()
+	blockerFile := blockerDir + string(os.PathSeparator) + "wdtt"
+	if err := os.WriteFile(blockerFile, []byte("not-a-dir"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("APPDATA", blockerDir)
+
+	prevObfs := core.GetObfsMode()
+	t.Cleanup(func() { core.SetObfsMode(prevObfs) })
+	core.SetObfsMode("unified")
+
+	app := &App{store: NewStore()}
+	if got, err := app.SetObfsMode("video"); err == nil {
+		t.Fatalf("expected write failure, got (%q, nil)", got)
+	}
+	if got := core.GetObfsMode(); got != "unified" {
+		t.Fatalf("process ObfsMode mutated on write failure: got %q, want unified", got)
+	}
+	if got := app.GetObfsMode(); got != "unified" {
+		t.Fatalf("stored ObfsMode mutated on write failure: got %q, want unified", got)
+	}
+}
+
+func TestPipelineTeamsColdStartupExceeding30sSucceedsAndRemainsBounded(t *testing.T) {
+	if got := defaultStepTimeout(stepVK, "teams"); got != core.TeamsInitialCredsTimeout {
+		t.Fatalf("defaultStepTimeout(stepVK, teams) = %v, want %v", got, core.TeamsInitialCredsTimeout)
+	}
+	if got := defaultStepTimeout(stepDNS, "teams"); got != core.TeamsInitialCredsTimeout {
+		t.Fatalf("defaultStepTimeout(stepDNS, teams) = %v, want %v", got, core.TeamsInitialCredsTimeout)
+	}
+	if got := defaultStepTimeout(stepVK, "anonymous"); got != 30*time.Second {
+		t.Fatalf("defaultStepTimeout(stepVK, anonymous) = %v, want 30s", got)
+	}
+
+	// Scale 1s -> 2ms so 30s = 60ms, 5 x 7s = 35s = 70ms (>30s), 120s = 240ms.
+	const scale = 2 * time.Millisecond
+	scaledTimeout := func(step connectionStep, mode string) time.Duration {
+		return time.Duration(defaultStepTimeout(step, mode)/time.Second) * scale
+	}
+
+	// Case 1: 5 sequential Teams requests totaling 35s-scaled (>30s non-Teams timer) succeed.
+	stopped := make(chan struct{}, 1)
+	pc := newPipelineControllerForMode(func() { stopped <- struct{}{} }, "teams")
+	pc.emit = func(context.Context, string, ...interface{}) {}
+	pc.stepTimeout = scaledTimeout
+	t.Cleanup(pc.close)
+	o := &Orchestrator{appCtx: context.Background(), pipeline: pc}
+
+	o.handlePipelineEvent(core.Event{Type: core.EventEvent, Name: "wrap_ready"})
+	o.handlePipelineEvent(core.Event{Type: core.EventEvent, Name: "pipeline_start"})
+	o.handlePipelineEvent(core.Event{Type: core.EventEvent, Name: "vk_start"})
+
+	if st := pipelineSnapshot(pc); st.Current != stepVK || !hasStep(st, stepDNS) {
+		t.Fatalf("Teams fetch must enter stepVK, got current=%s completed=%v", st.Current, st.Completed)
+	}
+	for req := 0; req < 5; req++ {
+		time.Sleep(7 * scale) // 5 x 7s-scaled = 35s-scaled > 30s-scaled
+	}
+	o.handlePipelineEvent(core.Event{Type: core.EventEvent, Name: "vk_creds_ok"})
+	st := pipelineSnapshot(pc)
+	if st.Failed != nil || !hasStep(st, stepVK) || st.Current != stepTurn {
+		t.Fatalf("slow Teams fetch (>30s-scaled) failed prematurely: current=%s failed=%v completed=%v", st.Current, st.Failed, st.Completed)
+	}
+	select {
+	case <-stopped:
+		t.Fatal("Teams session must not stop when total fetch exceeds 30s but stays within 120s")
+	default:
+	}
+
+	// Case 2: Teams stage still has a bounded deadline (times out past 120s-scaled).
+	stopped2 := make(chan struct{}, 1)
+	pc2 := newPipelineControllerForMode(func() { stopped2 <- struct{}{} }, "teams")
+	pc2.emit = func(context.Context, string, ...interface{}) {}
+	pc2.stepTimeout = scaledTimeout
+	t.Cleanup(pc2.close)
+	o2 := &Orchestrator{appCtx: context.Background(), pipeline: pc2}
+
+	o2.handlePipelineEvent(core.Event{Type: core.EventEvent, Name: "pipeline_start"})
+	o2.handlePipelineEvent(core.Event{Type: core.EventEvent, Name: "vk_start"})
+
+	select {
+	case <-stopped2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Teams pipeline stepVK must remain bounded and time out when fetch stalls")
+	}
+	st2 := pipelineSnapshot(pc2)
+	if st2.Failed == nil || *st2.Failed != string(stepVK) || !st2.TimedOut {
+		t.Fatalf("expected bounded stepVK timeout, got failed=%v timedOut=%v", st2.Failed, st2.TimedOut)
+	}
+}
+
 func pipelineTimerOff(pc *pipelineController) bool {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()

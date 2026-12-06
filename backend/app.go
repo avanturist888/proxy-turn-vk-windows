@@ -113,6 +113,8 @@ func (a *App) restoreSettings() {
 	a.closeAction.Store(st.CloseAction)
 	core.SetVkAuthMode(st.VkAuthMode)
 	core.SetAccountWorkersPerHash(st.AccountWorkersPerHash)
+	core.SetObfsMode(st.ObfsMode)
+	core.SetTeamsCacheFile(filepath.Join(a.store.configDir, "teams_creds.json"))
 	if st.AutoStart {
 		_ = SetAutoStart(true)
 	}
@@ -306,19 +308,22 @@ func (a *App) SetAccountWorkersPerHash(n int) int {
 	return result
 }
 
-// GetObfsMode returns the current RTP masking mode (audio/video).
+// GetObfsMode returns the current RTP masking mode (unified/audio/video).
 func (a *App) GetObfsMode() string {
-	return a.store.GetSettings().ObfsMode
+	return core.NormalizeObfsMode(a.store.GetSettings().ObfsMode)
 }
 
-// SetObfsMode sets and persists the RTP masking mode.
-func (a *App) SetObfsMode(mode string) string {
-	mode = core.NormalizeObfsMode(mode)
-	_ = a.store.UpdateSettings(func(st AppSettings) AppSettings {
-		st.ObfsMode = mode
+// SetObfsMode persists and applies the RTP masking mode.
+// Updates the process value only after the settings file write succeeds.
+func (a *App) SetObfsMode(mode string) (string, error) {
+	normalized := core.NormalizeObfsMode(mode)
+	if err := a.store.UpdateSettings(func(st AppSettings) AppSettings {
+		st.ObfsMode = normalized
 		return st
-	})
-	return mode
+	}); err != nil {
+		return "", err
+	}
+	return core.SetObfsMode(normalized), nil
 }
 
 // GetVkAuthStatus — статус авторизации VK (для UI).

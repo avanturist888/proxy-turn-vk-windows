@@ -211,7 +211,7 @@ func RunSession(
 			tc.Close()
 			_ = c.Close()
 			if isAuthError(err) {
-				handleAuthError(creds.CacheStreamID)
+				handleAuthError(creds.CacheStreamID, creds.User, creds.Pass)
 			}
 			errStr := err.Error()
 			if strings.Contains(errStr, "Quota") || strings.Contains(errStr, "486") {
@@ -239,11 +239,21 @@ func RunSession(
 	defer relay.Close()
 	defer tc.Close()
 
-	// Reset error count on successful allocation
-	getStreamCache(creds.CacheStreamID).errorCount.Store(0)
+	// Reset error count on successful allocation (only if cache still holds this snapshot).
+	resetAuthErrorCount(creds.CacheStreamID, creds.User, creds.Pass)
 
 	log.Printf("[СЕССИЯ #%d] Relay: %s", sessionID, relay.LocalAddr())
 			emitEvent(Event{Type: EventEvent, Name: "turn_allocated", Data: fmt.Sprintf("session=%d", sessionID)})
+
+	// Initialize obfs config per session before allocating relay/pipe resources.
+	useWrap := len(tp.WrapKey) == wrapKeyLen
+	var obfsCfg *ObfsConfig
+	var obfsWriteState *ObfsState
+	if useWrap {
+		obfsCfg = NewObfsConfig(tp.ObfsMode)
+		obfsWriteState = NewObfsState()
+		obfsWriteState.OfferExtension()
+	}
 
 	// Pipe для DTLS ↔ TURN relay
 	pipeA, pipeB := connutil.AsyncPacketPipe()
@@ -275,30 +285,21 @@ func RunSession(
 	var relayWg sync.WaitGroup
 	relayWg.Add(2)
 
-	useWrap := len(tp.WrapKey) == wrapKeyLen
-
-	// Initialize obfs config per session
-	var obfsCfg *ObfsConfig
-	var obfsWriteState *ObfsState
-	if useWrap {
-		obfsCfg = NewObfsConfig(tp.ObfsMode)
-		obfsWriteState = NewObfsState()
-	}
-
 	stopRelay := context.AfterFunc(sessCtx, func() {
 		_ = relay.SetDeadline(time.Now())
 		_ = pipeA.SetDeadline(time.Now())
 	})
 	defer stopRelay()
 
-	// relay → pipeA (UNWRAP: strip RTP header + decrypt)
+	// relay → pipeA (UNWRAP: strip RTP header + decrypt + replay check + ext/dual negotiation)
 	go func() {
 		defer relayWg.Done()
 		defer sessCancel()
-		// Max incoming: RTP header (12) + AEAD tag (16) + padding.
-		readBufLen := readBufSize + 80
+		// Max incoming: RTP header+ext (24) + AEAD tag (16) + padding (up to 60).
+		readBufLen := readBufSize + 128
 		buf := make([]byte, readBufLen)
 		plain := make([]byte, readBufSize)
+		var replay replayWindow
 		for {
 			n, _, readErr := relay.ReadFrom(buf)
 			if readErr != nil {
@@ -309,14 +310,16 @@ func RunSession(
 			}
 			payload := buf[:n]
 			if useWrap {
-				if !obfsIsRTPPacket(payload) {
-					log.Printf("[СЕССИЯ #%d] OBFS unwrap: unexpected packet (n=%d)", sessionID, n)
-					continue
-				}
-				m, wrapErr := obfsUnwrapPacket(tp.WrapKey, payload, plain)
+				m, dualActivated, accept, wrapErr := obfsReceivePacket(tp.WrapKey, payload, plain, &replay, obfsCfg, obfsWriteState)
 				if wrapErr != nil {
 					log.Printf("[СЕССИЯ #%d] OBFS unwrap: %v (n=%d)", sessionID, wrapErr, n)
 					continue
+				}
+				if !accept {
+					continue
+				}
+				if dualActivated {
+					log.Printf("[СЕССИЯ #%d] RTP: голос и видео идут отдельными потоками", sessionID)
 				}
 				payload = plain[:m]
 			}
@@ -459,7 +462,16 @@ func RunSession(
 	}
 
 	log.Printf("[ВОРКЕР #%d] [READY] Туннель готов к работе ✓", sessionID)
-			emitEvent(Event{Type: EventEvent, Name: "worker_ready", Data: fmt.Sprintf("worker=%d", sessionID)})
+	sessionAuthMode := tp.VkAuthMode
+	if strings.TrimSpace(sessionAuthMode) == "" {
+		sessionAuthMode = GetVkAuthMode()
+	} else {
+		sessionAuthMode = normalizeVkAuthMode(sessionAuthMode)
+	}
+	if sessionAuthMode == vkAuthModeTeams {
+		confirmTeamsStored(getCacheID(creds.CacheStreamID), creds.User, creds.Pass)
+	}
+	emitEvent(Event{Type: EventEvent, Name: "worker_ready", Data: fmt.Sprintf("worker=%d", sessionID)})
 
 	// Регистрация в диспетчере
 	slot := &WorkerSlot{

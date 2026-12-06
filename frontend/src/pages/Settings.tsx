@@ -4,9 +4,9 @@ import { settingsStore } from '../lib/store';
 import { tunnelStore } from '../lib/stores/tunnelStore';
 import { themeStore } from '../lib/stores/themeStore';
 import { toastStore } from '../lib/stores/toastStore';
-import type { AppSettings } from '../lib/types';
+import type { AppSettings, ObfsMode } from '../lib/types';
 import { DNS_PRESETS, FINGERPRINT_OPTIONS } from '../lib/types';
-import { SetTrayEnabled, SetAutoStart, GetAutoStart, SetCloseActionPreference, SetVkAuthMode, GetVkAuthMode, GetAccountWorkersPerHash, SetAccountWorkersPerHash, VkLogin } from '../../wailsjs/go/backend/App';
+import { SetTrayEnabled, SetAutoStart, GetAutoStart, SetCloseActionPreference, SetVkAuthMode, GetVkAuthMode, GetAccountWorkersPerHash, SetAccountWorkersPerHash, VkLogin, GetObfsMode, SetObfsMode } from '../../wailsjs/go/backend/App';
 import { EventsOn } from '../../wailsjs/runtime/runtime';
 
 function extractHashInput(raw: string): string {
@@ -28,7 +28,8 @@ export default function Settings() {
   const [mtuRaw, setMtuRaw] = useState(String(settings.mtu || 1280));
   const [dnsCustomRaw, setDnsCustomRaw] = useState(settings.dnsCustom || '');
   const [wgIface, setWgIface] = useState(settings.wgInterface || 'WDTT');
-  const [vkAuthMode, setVkAuthMode] = useState<'anonymous' | 'account'>('anonymous');
+  const [vkAuthMode, setVkAuthMode] = useState<'teams' | 'anonymous' | 'account'>('anonymous');
+  const [obfsMode, setObfsMode] = useState<ObfsMode>(settings.obfsMode || 'unified');
   const [accountPerHash, setAccountPerHash] = useState<number>(8);
   const [vkLoginBusy, setVkLoginBusy] = useState(false);
 
@@ -36,7 +37,14 @@ export default function Settings() {
   useEffect(() => themeStore.subscribe(setTheme), []);
   useEffect(() => {
     GetVkAuthMode().then(mode => {
-      setVkAuthMode(mode as 'anonymous' | 'account');
+      if (mode === 'teams' || mode === 'account' || mode === 'anonymous') {
+        setVkAuthMode(mode);
+      }
+    }).catch(() => {});
+    GetObfsMode().then(mode => {
+      if (mode === 'unified' || mode === 'audio' || mode === 'video') {
+        setObfsMode(mode);
+      }
     }).catch(() => {});
     GetAccountWorkersPerHash().then(n => {
       if (n >= 1 && n <= 10) setAccountPerHash(n);
@@ -203,16 +211,42 @@ export default function Settings() {
             </div>
           </div>
 
-          <div className="sp-row">
+          <div className={`sp-row${locked ? ' sp-row-locked' : ''}`}>
             <span className="sp-label">
               <span className="sp-label-main">
                 <IconRotate size={16} />
                 Маскировка трафика
               </span>
-              <span className="sp-label-sub">RTP payload type 111 (OPUS audio)</span>
+              <span className="sp-label-sub">
+                {obfsMode === 'unified'
+                  ? 'Голос (PT 111) + видео (PT 96), автопереговоры с сервером'
+                  : obfsMode === 'video'
+                    ? 'RTP payload type 96 (H.264 video)'
+                    : 'RTP payload type 111 (OPUS audio)'}
+              </span>
             </span>
-            <div className="sp-seg">
-              <button className="sp-seg-btn sp-seg-btn--active">Аудио</button>
+            <div className="sp-seg sp-seg--compact">
+              {([
+                { v: 'unified', l: 'Голос+видео', msg: 'Маскировка: голос + видео' },
+                { v: 'audio', l: 'Аудио', msg: 'Маскировка: аудио (OPUS)' },
+                { v: 'video', l: 'Видео', msg: 'Маскировка: видео (H.264)' },
+              ] as const).map(o => (
+                <button
+                  key={o.v}
+                  className={`sp-seg-btn${obfsMode === o.v ? ' sp-seg-btn--active' : ''}`}
+                  disabled={locked}
+                  onClick={() => {
+                    SetObfsMode(o.v).then(applied => {
+                      const norm = (applied === 'unified' || applied === 'video' ? applied : 'audio') as ObfsMode;
+                      setObfsMode(norm);
+                      update('obfsMode', norm);
+                      toastStore.show(o.msg, 2000);
+                    }).catch(() => {
+                      toastStore.show('Не удалось сохранить режим маскировки', 3000);
+                    });
+                  }}
+                >{o.l}</button>
+              ))}
             </div>
           </div>
 
@@ -359,22 +393,24 @@ export default function Settings() {
                 Режим авторизации
               </span>
               <span className="sp-label-sub">
-                {vkAuthMode === 'anonymous' 
-                  ? 'Анонимный режим (по умолчанию)' 
-                  : 'Вход через аккаунт VK (если анонимный не работает)'}
+                {vkAuthMode === 'teams'
+                  ? 'Гостевой TURN через VK Teams — аккаунт и ссылки не требуются'
+                  : vkAuthMode === 'account'
+                    ? 'Вход через аккаунт VK (если анонимный не работает)'
+                    : 'Анонимный вход по ссылкам звонков VK'}
               </span>
             </span>
-            <div className="sp-seg">
+            <div className="sp-seg sp-seg--compact">
               <button
-                className={`sp-seg-btn${vkAuthMode === 'anonymous' ? ' sp-seg-btn--active' : ''}`}
+                className={`sp-seg-btn${vkAuthMode === 'teams' ? ' sp-seg-btn--active' : ''}`}
                 disabled={locked}
                 onClick={() => {
-                  SetVkAuthMode('anonymous').then(() => {
-                    setVkAuthMode('anonymous');
-                    toastStore.show('Анонимный режим включён', 2000);
+                  SetVkAuthMode('teams').then(() => {
+                    setVkAuthMode('teams');
+                    toastStore.show('Режим VK Teams включён', 2000);
                   }).catch(() => {});
                 }}
-              >Аноним</button>
+              >VK Teams</button>
               <button
                 className={`sp-seg-btn${vkAuthMode === 'account' ? ' sp-seg-btn--active' : ''}`}
                 disabled={locked}
@@ -385,6 +421,16 @@ export default function Settings() {
                   }).catch(() => {});
                 }}
               >Аккаунт</button>
+              <button
+                className={`sp-seg-btn${vkAuthMode === 'anonymous' ? ' sp-seg-btn--active' : ''}`}
+                disabled={locked}
+                onClick={() => {
+                  SetVkAuthMode('anonymous').then(() => {
+                    setVkAuthMode('anonymous');
+                    toastStore.show('Анонимный режим включён', 2000);
+                  }).catch(() => {});
+                }}
+              >Аноним</button>
             </div>
           </div>
           {vkAuthMode === 'account' && (

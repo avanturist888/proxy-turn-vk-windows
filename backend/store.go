@@ -61,7 +61,7 @@ type Subscription struct {
 
 func (s *AppSettings) fillDefaults() {
 	if s.ObfsMode == "" {
-		s.ObfsMode = "audio"
+		s.ObfsMode = "unified"
 	}
 	if s.CaptchaMode == "" {
 		s.CaptchaMode = "auto"

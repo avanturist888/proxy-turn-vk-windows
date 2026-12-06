@@ -17,6 +17,10 @@ import (
 
 const (
 	workersPerGroup = 9
+	// TeamsInitialCredsTimeout — ограничение времени на получение кредов VK Teams
+	// (до 5 последовательных HTTP-запросов по 20с + повторы). Используется и
+	// группой воркеров, и таймером этапа в backend pipeline.
+	TeamsInitialCredsTimeout = 120 * time.Second
 )
 
 // Режим аккаунта VK: у каждой ссылки звонка свои TURN-креды и своя квота VK —
@@ -334,6 +338,9 @@ func workerGroupWithHooks(
 	)
 
 	credStreamID := groupID * 100
+	if sessionMode == vkAuthModeTeams {
+		emitEvent(Event{Type: EventEvent, Name: "vk_start", Data: ""})
+	}
 	creds, activeHashIndex, ok := acquireInitialCredsWithQuota(
 		groupCtx,
 		groupID,
@@ -345,7 +352,7 @@ func workerGroupWithHooks(
 		tp.accountQuota,
 		len(workerIDs),
 		func(callCtx context.Context, hash string, streamID int) (string, string, []string, error) {
-			credsCtx, credsCancel := context.WithTimeout(callCtx, credsFetchTimeoutForMode(120*time.Second, sessionMode))
+			credsCtx, credsCancel := context.WithTimeout(callCtx, credsFetchTimeoutForMode(TeamsInitialCredsTimeout, sessionMode))
 			defer credsCancel()
 			return fetchCreds(credsCtx, hash, streamID)
 		},
@@ -365,12 +372,22 @@ func workerGroupWithHooks(
 	var refreshMu sync.Mutex
 	var lastCredRefresh atomic.Int64 // unix-время последней ПОПЫТКИ обновления
 
-	refreshCreds := func(reason string) bool {
+	refreshCreds := func(reason, failedUser, failedPass string) bool {
 		refreshMu.Lock()
 		defer refreshMu.Unlock()
 
 		if groupCtx.Err() != nil {
 			return false
+		}
+
+		// Другой воркер уже обновил креды группы — не сбрасываем свежую замену.
+		if failedUser != "" {
+			credsMu.RLock()
+			curUser, curPass := creds.User, creds.Pass
+			credsMu.RUnlock()
+			if !sameCredsIdentity(curUser, curPass, failedUser, failedPass) {
+				return true
+			}
 		}
 
 		// Троттлим попытки, а не только успехи: при мёртвой сети (после сна,
@@ -384,7 +401,17 @@ func workerGroupWithHooks(
 		}
 		lastCredRefresh.Store(now)
 
-		getStreamCache(credStreamID).invalidate(credStreamID)
+		if failedUser != "" {
+			getStreamCache(credStreamID).invalidateIfMatch(credStreamID, failedUser, failedPass)
+			if sessionMode == vkAuthModeTeams {
+				dropTeamsStoredIfMatch(getCacheID(credStreamID), failedUser, failedPass)
+			}
+		} else {
+			getStreamCache(credStreamID).invalidate(credStreamID)
+			if sessionMode == vkAuthModeTeams {
+				dropTeamsStored(getCacheID(credStreamID))
+			}
+		}
 		// Hard timeout 35s — иначе зависший auth endpoint блокирует ретраи навсегда
 		// (в режиме аккаунта — время на вход в окне VK).
 		// От groupCtx — чтобы Stop или остановка лишней группы не ждали зависшего запроса.
@@ -556,10 +583,10 @@ func workerGroupWithHooks(
 					}
 					if turnAllocAttrMissing {
 						log.Printf("[ВОРКЕР #%d] [TURN] Allocate вернул неполный ответ, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
-						refreshCreds("TURN Allocate attribute-not-found")
+						refreshCreds("TURN Allocate attribute-not-found", credsSnapshot.User, credsSnapshot.Pass)
 					} else if turnCredRefreshNeeded {
 						log.Printf("[ВОРКЕР #%d] [TURN] Ошибка allocation/кредов, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
-						refreshCreds("TURN allocation error")
+						refreshCreds("TURN allocation error", credsSnapshot.User, credsSnapshot.Pass)
 					} else {
 						log.Printf("[ВОРКЕР #%d] Ошибка (попытка %d): %s", wid, attempt, errStr)
 					}
@@ -613,8 +640,15 @@ func credsFetchTimeout(base time.Duration) time.Duration {
 }
 
 func credsFetchTimeoutForMode(base time.Duration, mode string) time.Duration {
-	if normalizeVkAuthMode(mode) == "account" && vkAccountAuthTimeout > base {
-		return vkAccountAuthTimeout
+	switch normalizeVkAuthMode(mode) {
+	case "account":
+		if vkAccountAuthTimeout > base {
+			return vkAccountAuthTimeout
+		}
+	case vkAuthModeTeams:
+		if TeamsInitialCredsTimeout > base {
+			return TeamsInitialCredsTimeout
+		}
 	}
 	return base
 }
@@ -776,7 +810,7 @@ func acquireInitialCredsWithQuota(
 
 // Причины vk_fatal для пользователя.
 const (
-	anonCallsDisabledMessage      = "VK отключил анонимные звонки — включите режим «Аккаунт» в разделе «VK Авторизация» в настройках"
+	anonCallsDisabledMessage      = "VK отключил анонимные звонки — включите режим «VK Teams» или «Аккаунт» в разделе «VK Авторизация» в настройках"
 	vkAccountAuthCancelledMessage = "Вход в аккаунт VK отменён"
 )
 

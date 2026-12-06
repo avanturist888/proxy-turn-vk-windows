@@ -23,7 +23,7 @@ type Config struct {
 	Workers               int      // -n
 	AccountWorkersPerHash int      // потоков на ссылку в режиме аккаунта (0 = текущая настройка, по умолчанию 8, макс 10)
 	CaptchaMode           string   // -captcha-mode: auto/wv/rjs
-	VkAuthMode  string   // -vk-auth: anonymous/account
+	VkAuthMode  string   // -vk-auth: teams/anonymous/account
 	Fingerprint string   // -fingerprint: chrome/safari/...
 	ClientIDs   string   // -client-ids
 	WGInterface string   // -wg-interface, default "WDTT"
@@ -31,7 +31,7 @@ type Config struct {
 	DNSUpstream []string // -dns (если пусто — дефолт 8.8.8.8,1.1.1.1)
 	NoDNSProxy  bool     // -no-dns-proxy
 	WGConfigMTU int      // MTU для патча конфига (0 = default 1280)
-	ObfsMode    string   // "audio" (default) or "video" RTP masking
+	ObfsMode    string   // "unified", "audio", or "video" RTP masking
 
 	// ExcludeDomains — список паттернов доменов для исключения из туннеля.
 	// Поддерживает wildcards (*.example.com). Гибридный режим: DNS-прокси
@@ -139,7 +139,9 @@ func New(cfg Config) *Core {
 		events: make(chan Event, 256),
 	}
 	setCaptchaMode(cfg.CaptchaMode)
-	SetVkAuthMode(cfg.VkAuthMode)
+	if strings.TrimSpace(cfg.VkAuthMode) != "" {
+		SetVkAuthMode(cfg.VkAuthMode)
+	}
 	if cfg.Fingerprint != "" {
 		SetActiveFingerprint(cfg.Fingerprint)
 	}
@@ -155,7 +157,15 @@ func (c *Core) Start(ctx context.Context) (<-chan Event, error) {
 	if c.cfg.PeerAddr == "" {
 		return nil, fmt.Errorf("PeerAddr is required")
 	}
-	if len(c.cfg.Hashes) == 0 {
+	sessionMode := GetVkAuthMode()
+	if strings.TrimSpace(c.cfg.VkAuthMode) != "" {
+		sessionMode = normalizeVkAuthMode(c.cfg.VkAuthMode)
+	}
+	hashes := dedupeHashes(c.cfg.Hashes)
+	if sessionMode == vkAuthModeTeams {
+		hashes = []string{teamsLinkPlaceholder}
+		EnableTeamsUseTracking()
+	} else if len(hashes) == 0 {
 		return nil, fmt.Errorf("Hashes are required")
 	}
 	if c.cfg.Password == "" {
@@ -183,11 +193,6 @@ func (c *Core) Start(ctx context.Context) (<-chan Event, error) {
 	}
 
 	const maxWorkers = 108
-	hashes := dedupeHashes(c.cfg.Hashes)
-	sessionMode := GetVkAuthMode()
-	if strings.TrimSpace(c.cfg.VkAuthMode) != "" {
-		sessionMode = normalizeVkAuthMode(c.cfg.VkAuthMode)
-	}
 	account := sessionMode == "account"
 	perHash := c.cfg.AccountWorkersPerHash
 	if perHash <= 0 {
@@ -280,7 +285,15 @@ func (c *Core) Start(ctx context.Context) (<-chan Event, error) {
 	log.Printf("[CORE] Device ID: %s", c.cfg.DeviceID)
 	log.Printf("[CORE] Captcha: %s", captchaStatus)
 	log.Printf("[CORE] VK Auth: %s", sessionMode)
-	log.Printf("[CORE] Obfs: %s (PT=%d)", c.cfg.ObfsMode, map[string]uint8{"audio": 111, "video": 96}[c.cfg.ObfsMode])
+	obfsLabel := map[string]string{
+		"unified": "unified (PT=111/96)",
+		"video":   "video (PT=96)",
+		"audio":   "audio (PT=111)",
+	}[c.cfg.ObfsMode]
+	if obfsLabel == "" {
+		obfsLabel = c.cfg.ObfsMode
+	}
+	log.Printf("[CORE] Obfs: %s", obfsLabel)
 	if c.cfg.AutoWG {
 		log.Printf("[CORE] Windows WG: ON (iface=%s)", c.cfg.WGInterface)
 		if !c.cfg.NoDNSProxy {

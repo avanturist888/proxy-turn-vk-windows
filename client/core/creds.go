@@ -308,13 +308,47 @@ func getStreamCache(streamID int) *StreamCredentialsCache {
 
 func (c *StreamCredentialsCache) invalidate(streamID int) {
 	c.mutex.Lock()
+	wasTeams := c.creds.Mode == vkAuthModeTeams
 	c.creds = TurnCredentials{}
-	c.mutex.Unlock()
-
 	c.errorCount.Store(0)
 	c.lastErrorTime.Store(0)
+	if wasTeams {
+		dropTeamsStored(getCacheID(streamID))
+	}
+	c.mutex.Unlock()
 
 	log.Printf("[STREAM %d] [VK Auth] Credentials cache invalidated", streamID)
+}
+
+// invalidateIfMatch инвалидирует кэш (и дисковую запись Teams), только если
+// в кэше всё ещё тот же снимок кредов (user+pass). Устаревший воркер после
+// обновления кредов не может сбросить свежую замену.
+func (c *StreamCredentialsCache) invalidateIfMatch(streamID int, user, pass string) bool {
+	c.mutex.Lock()
+	if !sameCredsIdentity(c.creds.Username, c.creds.Password, user, pass) {
+		c.mutex.Unlock()
+		return false
+	}
+	wasTeams := c.creds.Mode == vkAuthModeTeams
+	c.creds = TurnCredentials{}
+	c.errorCount.Store(0)
+	c.lastErrorTime.Store(0)
+	if wasTeams {
+		dropTeamsStoredIfMatch(getCacheID(streamID), user, pass)
+	}
+	c.mutex.Unlock()
+
+	log.Printf("[STREAM %d] [VK Auth] Credentials cache invalidated", streamID)
+	return true
+}
+
+func resetAuthErrorCount(streamID int, user, pass string) {
+	cache := getStreamCache(streamID)
+	cache.mutex.Lock()
+	if sameCredsIdentity(cache.creds.Username, cache.creds.Password, user, pass) {
+		cache.errorCount.Store(0)
+	}
+	cache.mutex.Unlock()
 }
 
 func cloneStringSlice(in []string) []string {
@@ -335,12 +369,17 @@ func isAuthError(err error) bool {
 		strings.Contains(errStr, "stale nonce")
 }
 
-func handleAuthError(streamID int) bool {
+func handleAuthError(streamID int, user, pass string) bool {
 	cache := getStreamCache(streamID)
 	cacheID := getCacheID(streamID)
 
-	now := time.Now().Unix()
+	cache.mutex.Lock()
+	if !sameCredsIdentity(cache.creds.Username, cache.creds.Password, user, pass) {
+		cache.mutex.Unlock()
+		return false
+	}
 
+	now := time.Now().Unix()
 	if now-cache.lastErrorTime.Load() > int64(errorWindow.Seconds()) {
 		cache.errorCount.Store(0)
 	}
@@ -348,14 +387,24 @@ func handleAuthError(streamID int) bool {
 	count := cache.errorCount.Add(1)
 	cache.lastErrorTime.Store(now)
 
-	log.Printf("[STREAM %d] Auth error (cache=%d, count=%d/%d)", streamID, cacheID, count, maxCacheErrors)
-
+	invalidated := false
 	if count >= maxCacheErrors {
-		log.Printf("[VK Auth] Multiple auth errors detected (%d), invalidating cache %d", count, cacheID)
-		cache.invalidate(streamID)
-		return true
+		wasTeams := cache.creds.Mode == vkAuthModeTeams
+		cache.creds = TurnCredentials{}
+		cache.errorCount.Store(0)
+		cache.lastErrorTime.Store(0)
+		if wasTeams {
+			dropTeamsStoredIfMatch(cacheID, user, pass)
+		}
+		invalidated = true
 	}
-	return false
+	cache.mutex.Unlock()
+
+	log.Printf("[STREAM %d] Auth error (cache=%d, count=%d/%d)", streamID, cacheID, count, maxCacheErrors)
+	if invalidated {
+		log.Printf("[VK Auth] Multiple auth errors detected (%d), invalidating cache %d", count, cacheID)
+	}
+	return invalidated
 }
 
 // ─── Captcha lockout ───
@@ -419,6 +468,17 @@ func getVkCredsCachedForMode(ctx context.Context, link string, streamID int, pin
 		return cache.creds.Username, cache.creds.Password, cloneStringSlice(cache.creds.ServerAddrs), nil
 	}
 
+	if mode == vkAuthModeTeams {
+		tc, err := fetchTeamsCredentials(ctx, link, streamID)
+		if err != nil {
+			return "", "", nil, err
+		}
+		tc.Link = link
+		tc.Mode = mode
+		cache.creds = tc
+		return tc.Username, tc.Password, cloneStringSlice(tc.ServerAddrs), nil
+	}
+
 	user, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID, mode)
 	if err != nil {
 		return "", "", nil, err
@@ -480,6 +540,13 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (string, strin
 }
 
 func fetchVkCredsForMode(ctx context.Context, link string, streamID int, mode string) (string, string, []string, error) {
+	if mode == vkAuthModeTeams {
+		tc, err := fetchTeamsCredentials(ctx, link, streamID)
+		if err != nil {
+			return "", "", nil, err
+		}
+		return tc.Username, tc.Password, cloneStringSlice(tc.ServerAddrs), nil
+	}
 	if mode == "account" {
 		return fetchAccountVkCreds(ctx, link, streamID)
 	}

@@ -330,10 +330,36 @@ type pipelineController struct {
 	// ошибка DNS); попадает в Reason, если этап упадёт по таймауту.
 	hint string
 
+	vkAuthMode  string
+	stepTimeout func(step connectionStep, vkAuthMode string) time.Duration
+
 	done         bool // wg_up получен — этапы больше не отслеживаем
 	vkAuthWait   bool // ждём входа пользователя в аккаунт VK — этап VK без таймаута
 	dtlsOK       bool // хотя бы один воркер прошёл DTLS
 	dtlsFailures int  // провалов DTLS до первого успеха
+}
+
+func defaultStepTimeout(step connectionStep, vkAuthMode string) time.Duration {
+	switch step {
+	case stepDNS, stepVK:
+		if strings.EqualFold(strings.TrimSpace(vkAuthMode), "teams") {
+			// Холодный VK Teams делает до 5 последовательных HTTP-запросов (по 20с
+			// каждый) с общим бюджетом core.TeamsInitialCredsTimeout (120с).
+			return core.TeamsInitialCredsTimeout
+		}
+		// После pipeline_start (stepDNS) следующее событие — vk_creds_ok, так
+		// что этот таймер фактически ограничивает получение VK-кредов. 12с
+		// не хватало сразу после пробуждения/смены сети: первый запрос к VK
+		// API мог висеть на TCP-коннекте, и таймаут убивал сессию раньше,
+		// чем VK Auth успевал перейти на запасной путь.
+		return 30 * time.Second
+	case stepTurn, stepDTLS:
+		// TURN allocate + DTLS через relay: 3 параллельных хендшейка по 20с
+		// плюс retry воркеров. 12с было мало на медленных/лоссовых каналах.
+		return 40 * time.Second
+	default:
+		return 12 * time.Second
+	}
 }
 
 // dtlsFailuresBeforeFatal — сколько провалов DTLS-хендшейка (до первого
@@ -346,12 +372,18 @@ type pipelineController struct {
 const dtlsFailuresBeforeFatal = 12
 
 func newPipelineController(stopFunc func()) *pipelineController {
+	return newPipelineControllerForMode(stopFunc, "")
+}
+
+func newPipelineControllerForMode(stopFunc func(), vkAuthMode string) *pipelineController {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &pipelineController{
-		ctx:      ctx,
-		cancel:   cancel,
-		stopFunc: stopFunc,
-		emit:     runtime.EventsEmit,
+		ctx:         ctx,
+		cancel:      cancel,
+		stopFunc:    stopFunc,
+		emit:        runtime.EventsEmit,
+		vkAuthMode:  vkAuthMode,
+		stepTimeout: defaultStepTimeout,
 		state: pipelineState{
 			Visible: true,
 			// stepStart, а не stepDNS: иначе pipeline_start не меняет этап и
@@ -560,20 +592,11 @@ func (pc *pipelineController) armTimeoutLocked(appCtx context.Context, step conn
 	if step == stepWorkers || step == stepCaptcha || step == stepWG || (step == stepVK && pc.vkAuthWait) {
 		return
 	}
-	timeout := 12 * time.Second
-	switch step {
-	case stepDNS, stepVK:
-		// После pipeline_start (stepDNS) следующее событие — vk_creds_ok, так
-		// что этот таймер фактически ограничивает получение VK-кредов. 12с
-		// не хватало сразу после пробуждения/смены сети: первый запрос к VK
-		// API мог висеть на TCP-коннекте, и таймаут убивал сессию раньше,
-		// чем VK Auth успевал перейти на запасной путь.
-		timeout = 30 * time.Second
-	case stepTurn, stepDTLS:
-		// TURN allocate + DTLS через relay: 3 параллельных хендшейка по 20с
-		// плюс retry воркеров. 12с было мало на медленных/лоссовых каналах.
-		timeout = 40 * time.Second
+	timeoutFn := pc.stepTimeout
+	if timeoutFn == nil {
+		timeoutFn = defaultStepTimeout
 	}
+	timeout := timeoutFn(step, pc.vkAuthMode)
 	gen := pc.timerGen
 	pc.timer = time.AfterFunc(timeout, func() {
 		pc.onStepTimeout(appCtx, step, gen, timeout)
@@ -776,6 +799,14 @@ func (o *Orchestrator) launch(p ConnectParams, isReconnect bool) (*coreSession, 
 	if accountPerHash <= 0 {
 		accountPerHash = core.GetAccountWorkersPerHash()
 	}
+	obfsMode := p.ObfsMode
+	if obfsMode == "" {
+		obfsMode = prof.ObfsMode
+	}
+	if obfsMode == "" {
+		obfsMode = core.GetObfsMode()
+	}
+	p.ObfsMode = core.NormalizeObfsMode(obfsMode)
 
 	cfg := core.Config{
 		PeerAddr:              prof.PeerAddr,
@@ -816,7 +847,7 @@ func (o *Orchestrator) launch(p ConnectParams, isReconnect bool) (*coreSession, 
 	ok = true
 	// Остановка по ошибке схемы — не «по кнопке»: для reconnect-сессий
 	// она приведёт к следующей попытке с backoff.
-	o.installPipeline(newPipelineController(func() { o.stopSession(sess, false) }))
+	o.installPipeline(newPipelineControllerForMode(func() { o.stopSession(sess, false) }, p.VkAuthMode))
 	go o.forwardEvents(sess)
 	// Polling-цикл статистики для tray-иконки.
 	if o.onTray != nil {
@@ -1075,6 +1106,7 @@ func (o *Orchestrator) handlePipelineEvent(ev core.Event) bool {
 		pc.setCurrent(o.appCtx, stepVK)
 	case "dns_error":
 		pc.setHint(stepDNS, ev.Data)
+		pc.setHint(stepVK, ev.Data)
 	case "vk_auth_wait":
 		pc.waitVKAuth(o.appCtx)
 	case "vk_fatal":

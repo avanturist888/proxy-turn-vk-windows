@@ -119,7 +119,7 @@ var TurnCredsResultChan = make(chan TurnCredsPayload, 1)
 func normalizeVkAuthMode(mode string) string {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	switch mode {
-	case "account", "anonymous", "legacy":
+	case vkAuthModeTeams, "account", "anonymous", "legacy":
 		return mode
 	default:
 		return "anonymous"

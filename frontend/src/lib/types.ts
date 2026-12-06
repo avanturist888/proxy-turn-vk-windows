@@ -17,10 +17,10 @@ export interface Server {
 export type DnsProvider = 'google' | 'cloudflare' | 'yandex' | 'custom';
 export type CloseAction = 'ask' | 'hide' | 'exit';
 export type Fingerprint = 'chrome' | 'safari' | 'ios' | 'android' | 'firefox';
-export type ObfsMode = 'audio' | 'video';
+export type ObfsMode = 'unified' | 'audio' | 'video';
 
 export const FINGERPRINT_OPTIONS: Fingerprint[] = ['chrome', 'safari', 'ios', 'android', 'firefox'];
-export const OBFS_MODE_OPTIONS: ObfsMode[] = ['audio', 'video'];
+export const OBFS_MODE_OPTIONS: ObfsMode[] = ['unified', 'audio', 'video'];
 
 export interface AppSettings {
   bypassMode: 'РУЧ' | 'АВТ';
@@ -40,7 +40,7 @@ export interface AppSettings {
   wgInterface: string;          // имя WG-интерфейса (default "WDTT")
 
   closeAction: CloseAction;     // действие при нажатии X (default 'ask' = показать диалог)
-  obfsMode: ObfsMode;           // режим маскировки RTP: audio (OPUS/PT111) или video (H264/PT96)
+  obfsMode: ObfsMode;           // режим маскировки RTP: unified (голос+видео), audio (OPUS/PT111) или video (H264/PT96)
   autoReconnect: boolean;       // автоматически переподключаться после обрыва (default true)
 }
 
@@ -96,7 +96,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoWG: true,
   wgInterface: 'WDTT',
   closeAction: 'ask',
-  obfsMode: 'audio',
+  obfsMode: 'unified',
   autoReconnect: true,
 };
 

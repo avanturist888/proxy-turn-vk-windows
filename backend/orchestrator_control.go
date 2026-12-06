@@ -143,7 +143,7 @@ func manualParams(base ConnectParams, name string) ConnectParams {
 // настройками, как при errNoLastParams. Окно всегда передаёт captchaMode и
 // хеши.
 func selectionOnly(p ConnectParams) bool {
-	return p.CaptchaMode == "" && len(p.Hashes) == 0
+	return p.CaptchaMode == "" && len(p.Hashes) == 0 && p.VkAuthMode == ""
 }
 
 // switchParams — параметры прошлого подключения на профиле name с текущими
@@ -164,6 +164,7 @@ func switchParams(base ConnectParams, name string) ConnectParams {
 func withCurrentVkAuthMode(p ConnectParams) ConnectParams {
 	p.VkAuthMode = core.GetVkAuthMode()
 	p.AccountWorkersPerHash = core.GetAccountWorkersPerHash()
+	p.ObfsMode = core.GetObfsMode()
 	return p
 }
 

@@ -18,6 +18,7 @@ var vkExcludeCIDRs = []string{
 	"95.163.0.0/16",    // VK TURN (95.163.34.x и др.)
 	"95.213.0.0/18",    // VK (id.vk.ru, login.vk.com)
 	"155.212.192.0/20", // OK/VK (calls.okcdn.ru)
+	"178.237.16.0/20",  // VK Teams (u.myteam.vmailru.net)
 	"185.16.28.0/22",   // VK
 	"194.67.64.0/18",   // VK
 	"195.82.146.0/23",  // VK
