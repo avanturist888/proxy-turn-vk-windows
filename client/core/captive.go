@@ -55,8 +55,12 @@ const (
 
 	// Live-tunnel proof needs two consecutive ticks; a formerly open network
 	// needs three dead ticks before probing and portal handling resume.
-	captiveOpenAliveTicks = 2
-	captiveOpenDeadTicks  = 3
+	// While waiting for the tunnel to come up after an open probe (with DNS
+	// still on the physical network, not overridden to the local proxy), use
+	// a calmer 60s window so startup/auth does not churn probes every 9s.
+	captiveOpenAliveTicks       = 2
+	captiveOpenDeadTicks        = 3
+	captiveOpenWaitingDeadTicks = 20
 )
 
 // captiveProbeTarget — a check "is there internet beyond the gateway".
@@ -82,10 +86,10 @@ var captiveProbeTargets = []struct {
 	{url: "http://www.gstatic.com/generate_204", marker: ""},
 	// Control hosts, none of which portals whitelist. Open requires at least
 	// ONE of them to answer: a single host does not survive real networks
-	// (mobile operators filter example.com entirely — field 18.11). Both are
-	// plain-HTTP only by design; info.cern.ch is CERN infrastructure,
-	// neverssl.com exists exactly for portal testing.
+	// (ISPs/mobile operators filter whole domains or clouds). All three are
+	// plain-HTTP by design across independent providers (CERN, GCP, AWS).
 	{url: "http://info.cern.ch/", marker: "info.cern.ch", confirm: true},
+	{url: "http://http.badssl.com/", marker: "http.badssl.com", confirm: true},
 	{url: "http://neverssl.com/", marker: "NeverSSL", confirm: true},
 }
 
@@ -341,27 +345,36 @@ type captiveWatcher struct {
 	lastProbe       time.Time // only a definitive open/portal verdict updates this
 	nextProbe       time.Time
 	probePaused     bool
-	unknownTry      int
-	openKnown       bool
-	aliveTicks      int
-	deadTicks       int
-	aliveTrusted    bool // воркеры наблюдались мёртвыми на текущей сети
-	portalHost      string
-	portalURL       string
-	portalKind      captivePortalKind
-	whitelistStreak int               // подряд идущие whitelist-вердикты зонда
-	dnsServers      []string          // DNS физической сети для proxy при мёртвом туннеле
-	sourceIP        string            // IPv4 физического интерфейса для сетевого upstream
-	routes          map[string]bool   // added /32 via the gateway (probe, DNS, portal)
-	nrptRules       map[string]string // entry host → verified resolver
-	tunnelAlive     func() bool
-	stopCh          chan struct{}
-	doneCh          chan struct{}
+	unknownTry        int
+	openKnown         bool
+	openWaitingTunnel bool // open confirmed by probe before tunnel has ever been alive on this network
+	everAlive         bool // trusted live workers observed on the current network epoch
+	aliveTicks        int
+	deadTicks         int
+	aliveTrusted      bool // воркеры наблюдались мёртвыми на текущей сети
+	portalHost        string
+	portalURL         string
+	portalKind        captivePortalKind
+	whitelistStreak   int               // подряд идущие whitelist-вердикты зонда
+	dnsServers        []string          // DNS физической сети для proxy при мёртвом туннеле
+	sourceIP          string            // IPv4 физического интерфейса для сетевого upstream
+	routes            map[string]string // added /32 IP → gateway (probe, DNS, portal)
+	nrptRules         map[string]string // entry host → verified resolver
+	tunnelAlive       func() bool
+	stopCh            chan struct{}
+	doneCh            chan struct{}
 }
 
 var (
 	captiveMu     sync.Mutex
 	activeCaptive *captiveWatcher
+
+	// captiveRouteOpMu serializes OS route add/delete mutations across epochs
+	// and watcher restarts so a delayed delete can never remove a freshly
+	// installed route for the same prefix. Lock order: captiveRouteOpMu -> cw.mu.
+	captiveRouteOpMu        sync.Mutex
+	captiveRouteAddFn       = runRouteAdd
+	captiveRouteDeleteViaFn = runRouteDeleteVia
 )
 
 // startCaptiveWatch starts the single process-scoped watcher. Subsequent Core
@@ -380,7 +393,7 @@ func startCaptiveWatch(wgIface string, tunnelAlive func() bool) {
 	}
 	cw = &captiveWatcher{
 		wgIface:     wgIface,
-		routes:      make(map[string]bool),
+		routes:      make(map[string]string),
 		nrptRules:   make(map[string]string),
 		tunnelAlive: tunnelAlive,
 		stopCh:      make(chan struct{}),
@@ -407,12 +420,29 @@ func StopCaptiveWatcher() {
 	if cw == nil {
 		return
 	}
+	captiveRouteOpMu.Lock()
 	cw.mu.Lock()
 	if !cw.stoppedLocked() {
 		close(cw.stopCh)
 	}
+	routes := cw.routes
+	cw.routes = make(map[string]string)
+	hadNRPT := len(cw.nrptRules) > 0
+	cw.nrptRules = make(map[string]string)
 	cw.mu.Unlock()
-	cw.clearAllow()
+	for ip, gw := range routes {
+		captiveRouteDeleteViaFn(ip+"/32", gw)
+	}
+	captiveRouteOpMu.Unlock()
+
+	if hadNRPT {
+		if err := nrptRemoveAllTagged(); err != nil {
+			log.Printf("[CAPTIVE] Failed to remove NRPT rules: %v", err)
+		}
+	}
+	if len(routes) > 0 || hadNRPT {
+		flushSystemDNSCache()
+	}
 }
 
 func currentCaptiveWatcher() *captiveWatcher {
@@ -551,13 +581,21 @@ func resolvePortalKind(kind captivePortalKind, whitelistStreak *int) captivePort
 	return captivePortalSilent
 }
 
-// observeTunnelLocked updates open-network liveness streaks. Live ticks are
-// trusted only after workers were seen dead on the current network: right after
-// a network change old DTLS sessions can keep ActiveConnections>0 for a while.
-// Two trusted live ticks are required to finish an unknown/captive state. Once
-// open, one or two dead ticks preserve the override, while the third resumes
-// probing.
+// observeTunnelLocked updates open-network liveness streaks assuming DNS is
+// not overridden to the local proxy (kept for existing callers/tests).
 func (cw *captiveWatcher) observeTunnelLocked(alive bool) captiveTunnelAction {
+	return cw.observeTunnelWithDNSLocked(alive, false)
+}
+
+// observeTunnelWithDNSLocked updates open-network liveness streaks. Live ticks
+// are trusted only after workers were seen dead on the current network: right
+// after a network change old DTLS sessions can keep ActiveConnections>0 for a
+// while. Two trusted live ticks are required to finish an unknown/captive
+// state. Once open, a formerly live tunnel (or an active DNS override to the
+// dead proxy) recaptures after captiveOpenDeadTicks (9s); while still waiting
+// for initial tunnel bring-up with network DNS intact, a calmer
+// captiveOpenWaitingDeadTicks (60s) window avoids 9s probe/route churn.
+func (cw *captiveWatcher) observeTunnelWithDNSLocked(alive, dnsOverridden bool) captiveTunnelAction {
 	if alive {
 		if !cw.aliveTrusted {
 			// Возможно, хвост сессий прежней сети. Доказательство появится с
@@ -566,6 +604,8 @@ func (cw *captiveWatcher) observeTunnelLocked(alive bool) captiveTunnelAction {
 			return captiveTunnelWait
 		}
 		cw.deadTicks = 0
+		cw.everAlive = true
+		cw.openWaitingTunnel = false
 		if cw.openKnown {
 			cw.aliveTicks = 0
 			return captiveTunnelMaintainOpen
@@ -575,11 +615,11 @@ func (cw *captiveWatcher) observeTunnelLocked(alive bool) captiveTunnelAction {
 			return captiveTunnelWait
 		}
 		cw.aliveTicks = 0
-		if cw.active && cw.portalKind == captivePortalWhitelist {
-			// Воркеры могут работать через whitelist портала, пока web ещё закрыт:
-			// живой туннель не снимает режим. Но анти-лик обязателен — DNS
-			// возвращается в туннель (страница входа остаётся достижимой через
-			// свои exact-NRPT и /32), а снимает режим только open-проба.
+		if (cw.active && cw.portalKind == captivePortalWhitelist) || cw.whitelistStreak > 0 {
+			// Воркеры могут работать через whitelist портала, пока web ещё закрыт
+			// (или пока ждём вторую подтверждающую пробу whitelist): живой туннель
+			// не снимает режим и не обнуляет whitelistStreak. Анти-лик обязателен —
+			// DNS возвращается в туннель, а снимает режим/подозрение только open-проба.
 			return captiveTunnelWhitelistAlive
 		}
 		return captiveTunnelFinishOpen
@@ -590,16 +630,35 @@ func (cw *captiveWatcher) observeTunnelLocked(alive bool) captiveTunnelAction {
 	if !cw.openKnown {
 		return captiveTunnelContinue
 	}
+	deadLimit := captiveOpenDeadTicks
+	if cw.openWaitingTunnel && !dnsOverridden {
+		deadLimit = captiveOpenWaitingDeadTicks
+	}
 	cw.deadTicks++
-	if cw.deadTicks < captiveOpenDeadTicks {
+	if cw.deadTicks < deadLimit {
 		return captiveTunnelMaintainOpen
 	}
 	cw.deadTicks = 0
 	cw.openKnown = false
+	cw.openWaitingTunnel = false
 	cw.probePaused = false
 	cw.nextProbe = time.Time{}
 	cw.unknownTry = 0
 	return captiveTunnelRecapture
+}
+
+// tickDecisionLocked combines tunnel liveness and probe schedule under cw.mu.
+// Whitelist confirmation / active whitelist keeps scheduled probes running even
+// when tunnel workers are alive (workers may pass a portal whitelist while web
+// remains blocked).
+func (cw *captiveWatcher) tickDecisionLocked(alive, dnsOverridden bool, now time.Time) (action captiveTunnelAction, runProbe bool) {
+	due := !cw.probePaused && (cw.nextProbe.IsZero() || !now.Before(cw.nextProbe))
+	action = cw.observeTunnelWithDNSLocked(alive, dnsOverridden)
+	switch action {
+	case captiveTunnelContinue, captiveTunnelWait, captiveTunnelWhitelistAlive:
+		runProbe = due
+	}
+	return action, runProbe
 }
 
 // tick observes the network itself, so it also runs before WG configuration and
@@ -619,6 +678,7 @@ func (cw *captiveWatcher) tick() {
 		return
 	}
 	cw.refreshCaptiveUpstream(gw, iface)
+	dnsOverridden := dnsOverrideActive(iface)
 
 	cw.mu.Lock()
 	if cw.stoppedLocked() {
@@ -627,9 +687,7 @@ func (cw *captiveWatcher) tick() {
 	}
 	generation := cw.generation
 	alive := cw.tunnelAlive != nil && cw.tunnelAlive()
-	now := time.Now()
-	due := !cw.probePaused && (cw.nextProbe.IsZero() || !now.Before(cw.nextProbe))
-	action := cw.observeTunnelLocked(alive)
+	action, runProbe := cw.tickDecisionLocked(alive, dnsOverridden, time.Now())
 	cw.mu.Unlock()
 
 	switch action {
@@ -649,20 +707,18 @@ func (cw *captiveWatcher) tick() {
 		cw.applyDNSOverride(gw, iface, generation, "подтверждённая сеть")
 		return
 	case captiveTunnelWhitelistAlive:
-		// Whitelist-портал при живом туннеле: состояние и allow-правила
-		// сохраняются (страница входа доступна через свои exact-NRPT и /32,
-		// open-проба по-прежнему может снять режим), но DNS обязан вернуться
-		// в туннель — воркеры живы, анти-лик сильнее «не мешать».
+		// Whitelist-портал или его подтверждение при живом туннеле: DNS
+		// возвращается в туннель (анти-лик), но запланированная проба не
+		// отменяется — только open-проба снимает режим/подозрение.
 		cw.applyDNSOverride(gw, iface, generation, "whitelist-портал, живой туннель")
-		return
 	case captiveTunnelRecapture:
-		log.Printf("[CAPTIVE] Туннель не ожил после %d тиков — DNS возвращён сети, пробы возобновлены", captiveOpenDeadTicks)
+		log.Printf("[CAPTIVE] Туннель не ожил — DNS возвращён сети, пробы возобновлены")
 		recaptureInterfaceDNSForCaptive(iface, gw)
 		cw.refreshCaptiveUpstream(gw, iface)
 		cw.probe(gw, iface)
 		return
 	}
-	if due {
+	if runProbe {
 		cw.probe(gw, iface)
 	}
 }
@@ -680,20 +736,31 @@ func captiveNetworkChanged(gw, iface string) {
 // force=true the epoch advances even for the same gateway (route-guard refresh).
 func (cw *captiveWatcher) changeNetwork(gw, iface string, force bool) {
 	cw.mu.Lock()
-	if cw.stoppedLocked() {
+	if cw.stoppedLocked() || (!force && gw == cw.gw && iface == cw.iface) {
 		cw.mu.Unlock()
 		return
 	}
-	if !force && gw == cw.gw && iface == cw.iface {
+	cw.mu.Unlock()
+
+	captiveRouteOpMu.Lock()
+	cw.mu.Lock()
+	if cw.stoppedLocked() || (!force && gw == cw.gw && iface == cw.iface) {
 		cw.mu.Unlock()
+		captiveRouteOpMu.Unlock()
 		return
 	}
 	oldGw, oldIface := cw.gw, cw.iface
-	hadRules := len(cw.routes) > 0 || len(cw.nrptRules) > 0
+	routes := cw.routes
+	cw.routes = make(map[string]string)
+	hadNRPT := len(cw.nrptRules) > 0
+	cw.nrptRules = make(map[string]string)
+	hadRules := len(routes) > 0 || hadNRPT
 	cw.generation++
 	cw.gw, cw.iface = gw, iface
 	cw.active = false
 	cw.openKnown = false
+	cw.openWaitingTunnel = false
+	cw.everAlive = false
 	cw.portalHost, cw.portalURL = "", ""
 	cw.portalKind = captivePortalSilent
 	cw.whitelistStreak = 0
@@ -707,10 +774,22 @@ func (cw *captiveWatcher) changeNetwork(gw, iface string, force bool) {
 	cw.aliveTrusted = false
 	cw.mu.Unlock()
 
+	for ip, oldRouteGw := range routes {
+		captiveRouteDeleteViaFn(ip+"/32", oldRouteGw)
+	}
+	captiveRouteOpMu.Unlock()
+
 	if oldGw != "" || hadRules {
 		log.Printf("[CAPTIVE] Network changed (%s via %s → %s via %s) — allow rules removed, rechecking", oldGw, oldIface, gw, iface)
 	}
-	cw.clearAllow()
+	if hadNRPT {
+		if err := nrptRemoveAllTagged(); err != nil {
+			log.Printf("[CAPTIVE] Failed to remove NRPT rules: %v", err)
+		}
+	}
+	if len(routes) > 0 || hadNRPT {
+		flushSystemDNSCache()
+	}
 }
 
 // probe runs one network check. Gateway/interface are explicit; the generation
@@ -724,14 +803,18 @@ func (cw *captiveWatcher) probe(gw, iface string) {
 	}
 	cw.mu.Unlock()
 
-	verdict, portalHost, portalURL, portalKind := cw.runProbes(gw, iface, generation)
+	verdict, portalHost, portalURL, portalKind, baseline := cw.runProbes(gw, iface, generation)
 
 	switch verdict {
 	case captiveOpen:
+		cw.removeProbeRoutes(baseline, generation)
 		cw.finishOpen(gw, iface, generation, true, "успешный зонд")
 	case captivePortal:
-		cw.enterCaptive(gw, iface, generation, portalHost, portalURL, portalKind)
+		if !cw.enterCaptive(gw, iface, generation, portalHost, portalURL, portalKind) {
+			cw.removeProbeRoutes(baseline, generation)
+		}
 	default:
+		cw.removeProbeRoutes(baseline, generation)
 		cw.recordUnknown(gw, iface, generation)
 	}
 }
@@ -778,6 +861,11 @@ func (cw *captiveWatcher) finishOpen(gw, iface string, generation uint64, fromPr
 	}
 	cw.active = false
 	cw.openKnown = true
+	tunnelUp := cw.tunnelAlive != nil && cw.tunnelAlive()
+	if !fromProbe || (tunnelUp && cw.aliveTrusted) {
+		cw.everAlive = true
+	}
+	cw.openWaitingTunnel = fromProbe && !tunnelUp && !cw.everAlive
 	cw.probePaused = true
 	cw.nextProbe = time.Time{}
 	cw.unknownTry = 0
@@ -808,14 +896,14 @@ func (cw *captiveWatcher) finishOpen(gw, iface string, generation uint64, fromPr
 // зонда через шлюз. На open и unknown удаляет только маршруты, добавленные
 // этой попыткой; правила прежнего активного портала сохраняются до вердикта
 // open или живого туннеля (кроме whitelist, которому нужен именно open).
-func (cw *captiveWatcher) runProbes(gw, iface string, generation uint64) (captiveVerdict, string, string, captivePortalKind) {
+func (cw *captiveWatcher) runProbes(gw, iface string, generation uint64) (captiveVerdict, string, string, captivePortalKind, map[string]struct{}) {
 	baseline := cw.routeSnapshot()
 	dnsServers := captiveDNSServers(iface, gw)
 	if gw != "" && !captiveListContains(dnsServers, gw) {
 		dnsServers = append(dnsServers, gw)
 	}
 	if len(dnsServers) == 0 {
-		return captiveUnknown, "", "", captivePortalSilent
+		return captiveUnknown, "", "", captivePortalSilent, baseline
 	}
 	for _, srv := range dnsServers {
 		cw.addAllowRoute(srv, gw, generation)
@@ -823,7 +911,15 @@ func (cw *captiveWatcher) runProbes(gw, iface string, generation uint64) (captiv
 
 	var results []captiveProbeResult
 	var summary []string
+	confirmOpen := false
+	portalSeen := false
 	for _, tgt := range captiveProbeTargets {
+		if tgt.confirm && confirmOpen && !portalSeen {
+			// At least one non-whitelisted control host already confirmed open
+			// network and no earlier probe saw interception; skip redundant
+			// confirm targets to avoid dead-host timeouts on open networks.
+			continue
+		}
 		ips := cw.resolveAllowed(tgt.host, dnsServers, gw, generation)
 		if len(ips) == 0 {
 			summary = append(summary, tgt.host+"=нет DNS")
@@ -838,6 +934,11 @@ func (cw *captiveWatcher) runProbes(gw, iface string, generation uint64) (captiv
 		}
 		v, host := classifyCaptiveProbe(status, body, location, tgt.marker)
 		summary = append(summary, fmt.Sprintf("%s=%s", tgt.host, captiveVerdictName(v)))
+		if v == captivePortal {
+			portalSeen = true
+		} else if v == captiveOpen && tgt.confirm {
+			confirmOpen = true
+		}
 		results = append(results, captiveProbeResult{
 			confirm:  tgt.confirm,
 			verdict:  v,
@@ -847,10 +948,7 @@ func (cw *captiveWatcher) runProbes(gw, iface string, generation uint64) (captiv
 	}
 	verdict, portalHost, portalURL := aggregateCaptiveResults(results)
 	log.Printf("[CAPTIVE] Проба сети (%s via %s): %s → %s", iface, gw, strings.Join(summary, " "), captiveVerdictName(verdict))
-	if verdict != captivePortal {
-		cw.removeProbeRoutes(baseline)
-	}
-	return verdict, portalHost, portalURL, captivePortalKindFromResults(verdict, results)
+	return verdict, portalHost, portalURL, captivePortalKindFromResults(verdict, results), baseline
 }
 
 // captiveVerdictName — короткое имя вердикта для лога зонда.
@@ -900,13 +998,40 @@ func captiveEntryURL(portalURL, portalHost string) string {
 	return "http://www.msftconnecttest.com/redirect"
 }
 
+// decidePortalTransitionLocked advances whitelist confirmation streak and
+// decides whether to enter captive mode now. Redirect/hijack enters on the
+// first hit; a whitelist-only verdict (no redirect/hijack, only silent/DNS-less
+// control hosts while NCSI passed) requires captiveWhitelistConfirmVerdicts
+// consecutive hits before activating captive mode on a non-captive network.
+func (cw *captiveWatcher) decidePortalTransitionLocked(portalKind captivePortalKind, now time.Time) (enter bool, resolved captivePortalKind, streak int) {
+	resolved = resolvePortalKind(portalKind, &cw.whitelistStreak)
+	streak = cw.whitelistStreak
+	if portalKind == captivePortalWhitelist && !cw.active && resolved != captivePortalWhitelist {
+		cw.openKnown = false
+		cw.openWaitingTunnel = false
+		cw.probePaused = false
+		cw.nextProbe = now.Add(captiveUnknownRetryBase)
+		return false, resolved, streak
+	}
+	return true, resolved, streak
+}
+
 // enterCaptive activates or refreshes portal state. Newly revealed or changed
 // entry hosts are processed on every portal verdict, not only on the first one.
-func (cw *captiveWatcher) enterCaptive(gw, iface string, generation uint64, portalHost, portalURL string, portalKind captivePortalKind) {
+// Returns false when the verdict was stale or deferred pending whitelist confirmation.
+func (cw *captiveWatcher) enterCaptive(gw, iface string, generation uint64, portalHost, portalURL string, portalKind captivePortalKind) bool {
 	cw.mu.Lock()
 	if cw.stoppedLocked() || generation != cw.generation || gw != cw.gw || iface != cw.iface {
 		cw.mu.Unlock()
-		return
+		return false
+	}
+	now := time.Now()
+	enter, resolvedKind, streak := cw.decidePortalTransitionLocked(portalKind, now)
+	if !enter {
+		cw.mu.Unlock()
+		log.Printf("[CAPTIVE] Подозрение на whitelist-портал (%d/%d) — перепроверка через %v",
+			streak, captiveWhitelistConfirmVerdicts, captiveUnknownRetryBase)
+		return false
 	}
 	wasActive := cw.active
 	previousHost := cw.portalHost
@@ -919,10 +1044,11 @@ func (cw *captiveWatcher) enterCaptive(gw, iface string, generation uint64, port
 	portalHost = cw.portalHost
 	entryURL := cw.portalURL
 	cw.active = true
-	cw.portalKind = resolvePortalKind(portalKind, &cw.whitelistStreak)
+	cw.portalKind = resolvedKind
 	cw.openKnown = false
-	cw.lastProbe = time.Now()
-	cw.nextProbe = time.Now().Add(captiveProbeEvery)
+	cw.openWaitingTunnel = false
+	cw.lastProbe = now
+	cw.nextProbe = now.Add(captiveProbeEvery)
 	cw.probePaused = false
 	cw.unknownTry = 0
 	cw.aliveTicks = 0
@@ -981,6 +1107,7 @@ func (cw *captiveWatcher) enterCaptive(gw, iface string, generation uint64, port
 	if !wasActive || hostChanged || changed {
 		flushSystemDNSCache()
 	}
+	return true
 }
 
 // captiveShouldAutoLaunch решает, стоит ли открывать страницу входа: для
@@ -1126,18 +1253,19 @@ func (cw *captiveWatcher) applyDNSOverride(gw, iface string, generation uint64, 
 
 // clearAllow removes the /32 routes and all tagged NRPT rules added by captive mode.
 func (cw *captiveWatcher) clearAllow() {
+	captiveRouteOpMu.Lock()
 	cw.mu.Lock()
 	routes := cw.routes
-	cw.routes = make(map[string]bool)
+	cw.routes = make(map[string]string)
 	hadNRPT := len(cw.nrptRules) > 0
 	cw.nrptRules = make(map[string]string)
 	cw.mu.Unlock()
 
-	for ip, added := range routes {
-		if added {
-			runRouteDelete(ip + "/32")
-		}
+	for ip, gw := range routes {
+		captiveRouteDeleteViaFn(ip+"/32", gw)
 	}
+	captiveRouteOpMu.Unlock()
+
 	if hadNRPT {
 		if err := nrptRemoveAllTagged(); err != nil {
 			log.Printf("[CAPTIVE] Failed to remove NRPT rules: %v", err)
@@ -1174,38 +1302,33 @@ func dnsOverrideActive(iface string) bool {
 }
 
 // addAllowRoute adds a /32 route via the gateway and records it for cleanup.
-// Reservations and completions are rejected if the network epoch has moved on.
+// Serialized with route deletions via captiveRouteOpMu; stale completions roll
+// back via the exact gateway before releasing the lock.
 func (cw *captiveWatcher) addAllowRoute(ipStr, gw string, generation uint64) bool {
+	captiveRouteOpMu.Lock()
+	defer captiveRouteOpMu.Unlock()
+
 	cw.mu.Lock()
 	_, exists := cw.routes[ipStr]
 	need := !exists && !cw.stoppedLocked() && generation == cw.generation && gw == cw.gw
-	if need {
-		cw.routes[ipStr] = false
-	}
 	cw.mu.Unlock()
 	if !need {
 		return false
 	}
-	if !runRouteAdd(ipStr+"/32", gw) {
-		cw.mu.Lock()
-		if generation == cw.generation {
-			delete(cw.routes, ipStr)
-		}
-		cw.mu.Unlock()
+	if !captiveRouteAddFn(ipStr+"/32", gw) {
 		return false
 	}
 	cw.mu.Lock()
 	valid := !cw.stoppedLocked() && generation == cw.generation && gw == cw.gw
 	if valid {
-		if added, ok := cw.routes[ipStr]; ok && !added {
-			cw.routes[ipStr] = true
+		if cw.routes == nil {
+			cw.routes = make(map[string]string)
 		}
-	} else if generation == cw.generation {
-		delete(cw.routes, ipStr)
+		cw.routes[ipStr] = gw
 	}
 	cw.mu.Unlock()
 	if !valid {
-		runRouteDelete(ipStr + "/32")
+		captiveRouteDeleteViaFn(ipStr+"/32", gw)
 		return false
 	}
 	return true
@@ -1246,22 +1369,33 @@ func (cw *captiveWatcher) routeSnapshot() map[string]struct{} {
 	return out
 }
 
-// removeProbeRoutes removes only routes introduced by the current probe attempt.
-func (cw *captiveWatcher) removeProbeRoutes(baseline map[string]struct{}) {
+// removeProbeRoutes removes only routes introduced by the current probe attempt
+// when the watcher is still in the same network epoch. Serialized with route
+// additions via captiveRouteOpMu and deleted via the exact recorded gateway.
+func (cw *captiveWatcher) removeProbeRoutes(baseline map[string]struct{}, generation uint64) {
+	captiveRouteOpMu.Lock()
+	defer captiveRouteOpMu.Unlock()
+
 	cw.mu.Lock()
-	var ips []string
-	for ip, added := range cw.routes {
+	if cw.stoppedLocked() || generation != cw.generation {
+		cw.mu.Unlock()
+		return
+	}
+	type routeDel struct {
+		ip string
+		gw string
+	}
+	var dels []routeDel
+	for ip, gw := range cw.routes {
 		if _, existed := baseline[ip]; existed {
 			continue
 		}
-		if added {
-			ips = append(ips, ip)
-		}
+		dels = append(dels, routeDel{ip: ip, gw: gw})
 		delete(cw.routes, ip)
 	}
 	cw.mu.Unlock()
-	for _, ip := range ips {
-		runRouteDelete(ip + "/32")
+	for _, d := range dels {
+		captiveRouteDeleteViaFn(d.ip+"/32", d.gw)
 	}
 }
 
@@ -1317,6 +1451,8 @@ func captiveHTTPGetIP(rawURL, probeIP string) (statusCode int, body []byte, loca
 	return resp.StatusCode, b, resp.Header.Get("Location")
 }
 
+var flushSystemDNSCacheFn = flushSystemDNSCacheOS
+
 // flushSystemDNSCache resets the Windows resolver cache after rule changes.
-// Overridden per-OS (stub — for non-Windows builds).
-func flushSystemDNSCache() { flushSystemDNSCacheOS() }
+// Overridden per-OS (stub — for non-Windows builds) and in unit tests.
+func flushSystemDNSCache() { flushSystemDNSCacheFn() }

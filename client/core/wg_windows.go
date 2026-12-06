@@ -940,6 +940,17 @@ func runRouteDelete(cidr string) {
 	_ = cmd.Run()
 }
 
+// runRouteDeleteVia удаляет ранее добавленный маршрут через конкретный шлюз
+// (если gateway пуст — удаляет по префиксу).
+func runRouteDeleteVia(cidr, gateway string) {
+	if gateway != "" {
+		cmd := hiddenCmd("route", "delete", cidr, gateway)
+		_ = cmd.Run()
+		return
+	}
+	runRouteDelete(cidr)
+}
+
 func ensureWintunDLL() error {
 	exe, err := os.Executable()
 	if err != nil {

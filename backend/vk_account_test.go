@@ -573,3 +573,118 @@ func TestCaptchaCtrlRegistryIsolatedPerHWND(t *testing.T) {
 		t.Fatal("unregistering h1 broke h2 registration")
 	}
 }
+
+func TestIsVkCallJoinURL(t *testing.T) {
+	cases := map[string]bool{
+		"https://m.vk.com/call/join/abc123":      true,
+		"https://m.vk.ru/call/join/abc123/?x=1":  true,
+		"https://vk.ru/Call/Join/abc123":         true,
+		"https://login.vk.ru/call/join/abc123":   false,
+		"https://id.vk.com/call/join/abc123":     false,
+		"https://m.vk.ru/call/join":              false,
+		"https://m.vk.ru/login":                  false,
+		"https://m.vk.ru/feed":                   false,
+		"https://example.com/call/join/abc123":   false,
+		"https://m.vk.ru.evil.com/call/join/abc": false,
+	}
+	for uri, want := range cases {
+		if got := isVkCallJoinURL(uri); got != want {
+			t.Errorf("isVkCallJoinURL(%q) = %v, want %v", uri, got, want)
+		}
+	}
+}
+
+func TestVkTurnWindowStateDebouncesSSOBounce(t *testing.T) {
+	t0 := time.Date(2026, 12, 6, 20, 0, 0, 0, time.UTC)
+	st := newVkTurnWindowState(t0)
+
+	// Короткий SSO-редирект залогиненного профиля обратно на страницу звонка.
+	navs := []struct {
+		at  time.Duration
+		uri string
+	}{
+		{0, "https://m.vk.com/call/join/abc"},
+		{200 * time.Millisecond, "https://m.vk.ru/call/join/abc"},
+		{400 * time.Millisecond, "https://login.vk.ru/"},
+		{600 * time.Millisecond, "https://m.vk.ru/login"},
+		{800 * time.Millisecond, "https://m.vk.ru/call/join/abc"},
+	}
+	for _, n := range navs {
+		now := t0.Add(n.at)
+		if act := st.onNav(n.uri, now); act != vkTurnNavNone {
+			t.Fatalf("unexpected action %v on %s", act, n.uri)
+		}
+		if why, show := st.dueShowReason(now); show {
+			t.Fatalf("SSO bounce flashed window at %v (%s): %s", n.at, n.uri, why)
+		}
+	}
+	// После возврата на /call/join/... таймер показа по странице входа снят.
+	if why, show := st.dueShowReason(t0.Add(vkLoginBounceGrace + time.Second)); show {
+		t.Fatalf("cleared bounce still showed window: %s", why)
+	}
+	// Если страница звонка ждёт нажатия дольше vkSilentGrace — окно всё равно покажется.
+	if why, show := st.dueShowReason(t0.Add(vkSilentGrace + time.Millisecond)); !show || why != "креды не пришли" {
+		t.Fatalf("after vkSilentGrace got (%q, %v), want (креды не пришли, true)", why, show)
+	}
+}
+
+func TestVkTurnWindowStateShowsRealLoginAfterBounceGrace(t *testing.T) {
+	t0 := time.Date(2026, 12, 6, 20, 0, 0, 0, time.UTC)
+	st := newVkTurnWindowState(t0)
+
+	st.onNav("https://m.vk.com/call/join/abc", t0)
+	st.onNav("https://id.vk.ru/auth?app_id=1", t0.Add(200*time.Millisecond))
+	// Повторный адрес входа не сбрасывает таймер, и посторонний URL не снимает его.
+	st.onNav("https://m.vk.ru/login", t0.Add(1500*time.Millisecond))
+	st.onNav("about:blank", t0.Add(2000*time.Millisecond))
+
+	if _, show := st.dueShowReason(t0.Add(200*time.Millisecond + vkLoginBounceGrace - time.Millisecond)); show {
+		t.Fatal("window shown before vkLoginBounceGrace elapsed")
+	}
+	why, show := st.dueShowReason(t0.Add(200*time.Millisecond + vkLoginBounceGrace))
+	if !show || why != "страница входа" {
+		t.Fatalf("real login got (%q, %v), want (страница входа, true)", why, show)
+	}
+	// После входа и перехода на /feed окно прячется и возвращается к звонку.
+	loggedInAt := t0.Add(30 * time.Second)
+	if act := st.onNav("https://m.vk.ru/feed", loggedInAt); act != vkTurnNavHideAndRejoin {
+		t.Fatalf("after login /feed action = %v, want vkTurnNavHideAndRejoin", act)
+	}
+	if st.shown {
+		t.Fatal("window must be marked hidden after /feed")
+	}
+	// Новый vkSilentGrace начинается с момента входа.
+	if _, show := st.dueShowReason(loggedInAt.Add(vkSilentGrace - time.Millisecond)); show {
+		t.Fatal("graceUntil was not reset after /feed")
+	}
+}
+
+func TestVkTurnWindowStateFastLoginToFeedDuringBounceGrace(t *testing.T) {
+	t0 := time.Date(2026, 12, 6, 20, 0, 0, 0, time.UTC)
+	st := newVkTurnWindowState(t0)
+
+	st.onNav("https://m.vk.com/call/join/abc", t0)
+	st.onNav("https://login.vk.ru/", t0.Add(200*time.Millisecond))
+	// Быстрый автовход завершается на /feed внутри 3-секундного grace, пока окно скрыто.
+	feedAt := t0.Add(1 * time.Second)
+	if act := st.onNav("https://m.vk.ru/feed", feedAt); act != vkTurnNavHideAndRejoin {
+		t.Fatalf("fast login /feed during bounce grace = %v, want vkTurnNavHideAndRejoin", act)
+	}
+	if st.shown {
+		t.Fatal("window must stay hidden on fast login to /feed")
+	}
+	// Таймер loginPendingAt снят — через 3 с окно не вспыхнет на ленте.
+	if why, show := st.dueShowReason(feedAt.Add(vkLoginBounceGrace + time.Second)); show {
+		t.Fatalf("stale login timer fired after /feed rejoin: %s", why)
+	}
+	// Повторный цикл login -> /feed в том же скрытом режиме не зацикливается:
+	// второй раз /feed не сбрасывает таймер и окно показывается через vkLoginBounceGrace.
+	reloginAt := feedAt.Add(2 * time.Second)
+	st.onNav("https://login.vk.ru/", reloginAt)
+	if act := st.onNav("https://m.vk.ru/feed", reloginAt.Add(500*time.Millisecond)); act != vkTurnNavNone {
+		t.Fatalf("repeated hidden /feed loop must be capped, got %v", act)
+	}
+	if why, show := st.dueShowReason(reloginAt.Add(vkLoginBounceGrace)); !show || why != "страница входа" {
+		t.Fatalf("repeated hidden /feed must fall back to showing window, got (%q, %v)", why, show)
+	}
+}

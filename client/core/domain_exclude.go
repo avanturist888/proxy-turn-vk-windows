@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -522,11 +524,25 @@ func normalizeIP(ip net.IP) string {
 
 // ─── DNS resolution ──────────────────────────────────────────────────────────
 
+var dnsQueryIDSeq atomic.Uint32
+
+func nextDNSQueryID() uint16 {
+	for {
+		if id := uint16(dnsQueryIDSeq.Add(1)); id != 0 {
+			return id
+		}
+	}
+}
+
 // resolveDomainA резолвит домен через указанный DNS-сервер, возвращает A-записи.
 // Если задан sourceIP — биндит исходящий сокет на него, чтобы запрос пошёл
 // через оригинальный интерфейс (не через туннель).
 func resolveDomainA(domain, dnsServer, sourceIP string) ([]net.IP, error) {
-	rAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(dnsServer, "53"))
+	return resolveDomainAAddr(domain, net.JoinHostPort(dnsServer, "53"), sourceIP, 2, 2500*time.Millisecond)
+}
+
+func resolveDomainAAddr(domain, serverAddr, sourceIP string, attempts int, attemptTimeout time.Duration) ([]net.IP, error) {
+	rAddr, err := net.ResolveUDPAddr("udp", serverAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -542,37 +558,58 @@ func resolveDomainA(domain, dnsServer, sourceIP string) ([]net.IP, error) {
 		conn, err = net.DialUDP("udp", nil, rAddr)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("dial %s: %w", dnsServer, err)
+		return nil, fmt.Errorf("dial %s: %w", serverAddr, err)
 	}
 	defer conn.Close()
 
-	// Собираем минимальный DNS-запрос (A-запись, рекурсия).
-	query := buildDNSQuery(domain)
-	conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := conn.Write(query); err != nil {
-		return nil, fmt.Errorf("write: %w", err)
+	// Минимальный DNS-запрос (A-запись, рекурсия) с ненулевым ID; один повтор
+	// UDP при таймауте чтения переживает разовую потерю пакета на Wi-Fi/роутере.
+	if attempts < 1 {
+		attempts = 1
 	}
-
+	id := nextDNSQueryID()
+	query := buildDNSQueryWithID(domain, id)
 	resp := make([]byte, 4096)
-	n, err := conn.Read(resp)
-	if err != nil {
-		return nil, fmt.Errorf("read: %w", err)
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		_ = conn.SetDeadline(time.Now().Add(attemptTimeout))
+		if _, err := conn.Write(query); err != nil {
+			return nil, fmt.Errorf("write: %w", err)
+		}
+		for {
+			n, err := conn.Read(resp)
+			if err != nil {
+				lastErr = fmt.Errorf("read: %w", err)
+				var ne net.Error
+				if errors.As(err, &ne) && ne.Timeout() {
+					break
+				}
+				return nil, lastErr
+			}
+			if n < 2 || binary.BigEndian.Uint16(resp[:2]) != id {
+				continue
+			}
+			return parseDNSARecords(resp[:n])
+		}
 	}
-
-	return parseDNSARecords(resp[:n])
+	return nil, lastErr
 }
 
 // buildDNSQuery собирает DNS-запрос для A-записи с recursion desired.
 func buildDNSQuery(domain string) []byte {
+	return buildDNSQueryWithID(domain, nextDNSQueryID())
+}
+
+func buildDNSQueryWithID(domain string, id uint16) []byte {
 	buf := make([]byte, 0, 64)
 
-	// Header: ID=0, flags=0x0100 (RD=1), QDCOUNT=1
-	buf = append(buf, 0x00, 0x00) // ID
-	buf = append(buf, 0x01, 0x00) // flags: RD=1, opcode=0
-	buf = append(buf, 0x00, 0x01) // QDCOUNT=1
-	buf = append(buf, 0x00, 0x00) // ANCOUNT
-	buf = append(buf, 0x00, 0x00) // NSCOUNT
-	buf = append(buf, 0x00, 0x00) // ARCOUNT
+	// Header: non-zero ID, flags=0x0100 (RD=1), QDCOUNT=1
+	buf = append(buf, byte(id>>8), byte(id)) // ID
+	buf = append(buf, 0x01, 0x00)            // flags: RD=1, opcode=0
+	buf = append(buf, 0x00, 0x01)            // QDCOUNT=1
+	buf = append(buf, 0x00, 0x00)            // ANCOUNT
+	buf = append(buf, 0x00, 0x00)            // NSCOUNT
+	buf = append(buf, 0x00, 0x00)            // ARCOUNT
 
 	// QNAME: domain split by dots, each label prefixed by length
 	parts := strings.Split(domain, ".")

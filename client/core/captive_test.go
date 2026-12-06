@@ -5,7 +5,11 @@ package core
 // Unit tests — network functions are not called.
 
 import (
+	"encoding/binary"
+	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -653,7 +657,7 @@ func TestStopCaptiveWatcherDoesNotWaitForInflightProbe(t *testing.T) {
 	cw := &captiveWatcher{
 		stopCh:    make(chan struct{}),
 		doneCh:    make(chan struct{}), // deliberately never closed: probe is still in flight
-		routes:    make(map[string]bool),
+		routes:    make(map[string]string),
 		nrptRules: make(map[string]string),
 	}
 	captiveMu.Lock()
@@ -684,4 +688,580 @@ func TestStopCaptiveWatcherDoesNotWaitForInflightProbe(t *testing.T) {
 	if current := currentCaptiveWatcher(); current != nil {
 		t.Fatalf("watcher still registered: %p", current)
 	}
+}
+
+func TestCaptiveWhitelistRequiresConfirmationBeforeEntering(t *testing.T) {
+	cw := &captiveWatcher{
+		gw: "192.0.2.1", iface: "test0", generation: 1,
+		openKnown: true, openWaitingTunnel: true, probePaused: true,
+		stopCh: make(chan struct{}),
+	}
+	t0 := time.Date(2026, 12, 6, 20, 0, 0, 0, time.UTC)
+
+	// Первое подозрение на whitelist-портал (напр. разовый сбой DNS confirm-хоста)
+	// не включает captive-режим, а ставит перепроверку через captiveUnknownRetryBase.
+	enter, resolved, streak := cw.decidePortalTransitionLocked(captivePortalWhitelist, t0)
+	if enter || resolved != captivePortalSilent || streak != 1 {
+		t.Fatalf("1st whitelist suspect = (enter=%v, resolved=%v, streak=%d), want (false, silent, 1)", enter, resolved, streak)
+	}
+	if cw.active || cw.openKnown || cw.openWaitingTunnel || cw.probePaused || !cw.nextProbe.Equal(t0.Add(captiveUnknownRetryBase)) {
+		t.Fatalf("unexpected state after 1st suspect: active=%v open=%v waiting=%v paused=%v next=%v",
+			cw.active, cw.openKnown, cw.openWaitingTunnel, cw.probePaused, cw.nextProbe)
+	}
+
+	// Второе подряд попадание подтверждает whitelist-портал и разрешает вход.
+	enter, resolved, streak = cw.decidePortalTransitionLocked(captivePortalWhitelist, t0.Add(captiveUnknownRetryBase))
+	if !enter || resolved != captivePortalWhitelist || streak != 2 {
+		t.Fatalf("2nd whitelist suspect = (enter=%v, resolved=%v, streak=%d), want (true, whitelist, 2)", enter, resolved, streak)
+	}
+
+	// Прямой перехват/редирект входит в captive-режим сразу с первого раза и сбрасывает streak.
+	cw2 := &captiveWatcher{whitelistStreak: 1, stopCh: make(chan struct{})}
+	enter, resolved, streak = cw2.decidePortalTransitionLocked(captivePortalRedirect, t0)
+	if !enter || resolved != captivePortalRedirect || streak != 0 {
+		t.Fatalf("redirect transition = (enter=%v, resolved=%v, streak=%d), want (true, redirect, 0)", enter, resolved, streak)
+	}
+}
+
+func TestCaptiveOpenWaitingTunnelUsesCalmThresholdWithoutDNSOverride(t *testing.T) {
+	cw := &captiveWatcher{
+		openKnown:         true,
+		openWaitingTunnel: true,
+		probePaused:       true,
+		stopCh:            make(chan struct{}),
+	}
+	// Пока туннель ещё не поднимался и DNS сети не подменён на 127.0.0.1,
+	// ждём captiveOpenWaitingDeadTicks (60 с), а не 3 тика (9 с).
+	for tick := 1; tick < captiveOpenWaitingDeadTicks; tick++ {
+		if action := cw.observeTunnelWithDNSLocked(false, false); action != captiveTunnelMaintainOpen {
+			t.Fatalf("waiting dead tick %d = %v, want maintainOpen", tick, action)
+		}
+	}
+	if action := cw.observeTunnelWithDNSLocked(false, false); action != captiveTunnelRecapture {
+		t.Fatalf("waiting dead tick %d = %v, want recapture", captiveOpenWaitingDeadTicks, action)
+	}
+	if cw.openKnown || cw.openWaitingTunnel {
+		t.Fatalf("recapture left open=%v waiting=%v", cw.openKnown, cw.openWaitingTunnel)
+	}
+
+	// Если DNS уже подменён на локальный прокси — быстрый recapture за 3 тика.
+	cw2 := &captiveWatcher{
+		openKnown:         true,
+		openWaitingTunnel: true,
+		probePaused:       true,
+		stopCh:            make(chan struct{}),
+	}
+	for tick := 1; tick < captiveOpenDeadTicks; tick++ {
+		if action := cw2.observeTunnelWithDNSLocked(false, true); action != captiveTunnelMaintainOpen {
+			t.Fatalf("dnsOverridden dead tick %d = %v, want maintainOpen", tick, action)
+		}
+	}
+	if action := cw2.observeTunnelWithDNSLocked(false, true); action != captiveTunnelRecapture {
+		t.Fatalf("dnsOverridden dead tick %d = %v, want recapture", captiveOpenDeadTicks, action)
+	}
+
+	// Как только туннель хоть раз стал живым, режим ожидания снимается и
+	// последующее падение снова ловится за 3 тика.
+	cw3 := &captiveWatcher{
+		openKnown:         true,
+		openWaitingTunnel: true,
+		aliveTrusted:      true,
+		probePaused:       true,
+		stopCh:            make(chan struct{}),
+	}
+	if action := cw3.observeTunnelWithDNSLocked(true, false); action != captiveTunnelMaintainOpen {
+		t.Fatalf("alive tick = %v, want maintainOpen", action)
+	}
+	if cw3.openWaitingTunnel {
+		t.Fatal("alive tick must clear openWaitingTunnel")
+	}
+	for tick := 1; tick < captiveOpenDeadTicks; tick++ {
+		if action := cw3.observeTunnelWithDNSLocked(false, false); action != captiveTunnelMaintainOpen {
+			t.Fatalf("post-alive dead tick %d = %v, want maintainOpen", tick, action)
+		}
+	}
+	if action := cw3.observeTunnelWithDNSLocked(false, false); action != captiveTunnelRecapture {
+		t.Fatalf("post-alive dead tick %d = %v, want recapture", captiveOpenDeadTicks, action)
+	}
+}
+
+func TestCaptiveRemoveProbeRoutesRejectsStaleGeneration(t *testing.T) {
+	prevDel := captiveRouteDeleteViaFn
+	t.Cleanup(func() { captiveRouteDeleteViaFn = prevDel })
+	var deleted []string
+	captiveRouteDeleteViaFn = func(cidr, gw string) {
+		deleted = append(deleted, cidr+" via "+gw)
+	}
+
+	cw := &captiveWatcher{
+		generation: 2,
+		routes:     map[string]string{"198.51.100.1": "192.0.2.2"},
+		stopCh:     make(chan struct{}),
+	}
+	// Старая эпоха не должна удалять маршруты новой эпохи.
+	cw.removeProbeRoutes(map[string]struct{}{}, 1)
+	if _, ok := cw.routes["198.51.100.1"]; !ok || len(deleted) != 0 {
+		t.Fatalf("stale generation deleted route of newer generation: routes=%v deleted=%v", cw.routes, deleted)
+	}
+	cw.removeProbeRoutes(map[string]struct{}{}, 2)
+	if len(cw.routes) != 0 || len(deleted) != 1 || deleted[0] != "198.51.100.1/32 via 192.0.2.2" {
+		t.Fatalf("current generation did not remove probe route via recorded gw: routes=%v deleted=%v", cw.routes, deleted)
+	}
+}
+
+func TestCaptiveTickKeepsWhitelistConfirmationProbeWhenTunnelAlive(t *testing.T) {
+	t0 := time.Date(2026, 12, 6, 20, 0, 0, 0, time.UTC)
+	cw := &captiveWatcher{
+		gw: "192.0.2.1", iface: "test0", generation: 1,
+		aliveTrusted: true,
+		stopCh:       make(chan struct{}),
+	}
+
+	// 1. Первая whitelist-проба откладывает вход и назначает повтор через 5 с.
+	enter, _, streak := cw.decidePortalTransitionLocked(captivePortalWhitelist, t0)
+	if enter || streak != 1 {
+		t.Fatalf("1st whitelist = (enter=%v, streak=%d), want (false, 1)", enter, streak)
+	}
+
+	// 2. За время ожидания воркеры ожили на 2 доверенных тика: tickDecisionLocked
+	// не должен вызывать finishOpen и сбрасывать whitelistStreak.
+	act1, probe1 := cw.tickDecisionLocked(true, false, t0.Add(1*time.Second))
+	if act1 != captiveTunnelWait || probe1 {
+		t.Fatalf("live tick 1 = (action=%v, probe=%v), want (wait, false)", act1, probe1)
+	}
+	act2, probe2 := cw.tickDecisionLocked(true, false, t0.Add(3*time.Second))
+	if act2 != captiveTunnelWhitelistAlive || probe2 {
+		t.Fatalf("live tick 2 = (action=%v, probe=%v), want (whitelistAlive, false)", act2, probe2)
+	}
+	if cw.openKnown || cw.probePaused || cw.whitelistStreak != 1 {
+		t.Fatalf("live ticks cancelled whitelist confirmation: open=%v paused=%v streak=%d",
+			cw.openKnown, cw.probePaused, cw.whitelistStreak)
+	}
+
+	// 3. Когда наступает t0+5s при живых воркерах, запланированная проба
+	// обязательно запускается (и на 1-м, и на 2-м тике — в частности при whitelistAlive).
+	act3, probe3 := cw.tickDecisionLocked(true, false, t0.Add(captiveUnknownRetryBase))
+	if act3 != captiveTunnelWait || !probe3 {
+		t.Fatalf("due live tick 3 = (action=%v, probe=%v), want (wait, true)", act3, probe3)
+	}
+	// Если due совпал прямо с 2-м живым тиком (captiveTunnelWhitelistAlive) —
+	// runProbe всё равно обязан быть true.
+	act4, probe4 := cw.tickDecisionLocked(true, false, t0.Add(captiveUnknownRetryBase+time.Second))
+	if act4 != captiveTunnelWhitelistAlive || !probe4 {
+		t.Fatalf("due live tick 4 = (action=%v, probe=%v), want (whitelistAlive, true)", act4, probe4)
+	}
+
+	// 4. Вторая whitelist-проба подтверждает sticky whitelist-портал.
+	enter2, resolved2, streak2 := cw.decidePortalTransitionLocked(captivePortalWhitelist, t0.Add(captiveUnknownRetryBase+time.Second))
+	if !enter2 || resolved2 != captivePortalWhitelist || streak2 != 2 {
+		t.Fatalf("2nd whitelist = (enter=%v, resolved=%v, streak=%d), want (true, whitelist, 2)", enter2, resolved2, streak2)
+	}
+}
+
+func TestCaptiveEverAlivePreservesFastRecaptureAfterOpenProbe(t *testing.T) {
+	alive := true
+	cw := &captiveWatcher{
+		gw: "192.0.2.1", iface: "test0", generation: 1,
+		openKnown:    true,
+		aliveTrusted: true,
+		probePaused:  true,
+		tunnelAlive:  func() bool { return alive },
+		stopCh:       make(chan struct{}),
+		routes:       make(map[string]string),
+		nrptRules:    make(map[string]string),
+	}
+
+	// 1. Туннель был жив на этой сети → everAlive=true.
+	if act := cw.observeTunnelWithDNSLocked(true, false); act != captiveTunnelMaintainOpen {
+		t.Fatalf("live tick = %v, want maintainOpen", act)
+	}
+	if !cw.everAlive {
+		t.Fatal("trusted live tick must set everAlive")
+	}
+
+	// 2. Туннель упал → через 3 тика recapture.
+	alive = false
+	for tick := 1; tick < captiveOpenDeadTicks; tick++ {
+		if act := cw.observeTunnelWithDNSLocked(false, false); act != captiveTunnelMaintainOpen {
+			t.Fatalf("dead tick %d = %v, want maintainOpen", tick, act)
+		}
+	}
+	if act := cw.observeTunnelWithDNSLocked(false, false); act != captiveTunnelRecapture {
+		t.Fatalf("3rd dead tick = %v, want recapture", act)
+	}
+
+	// 3. HTTP-проба подтвердила open при всё ещё мёртвых воркерах:
+	// everAlive сохранён, поэтому openWaitingTunnel остаётся false.
+	cw.finishOpen(cw.gw, cw.iface, cw.generation, true, "успешный зонд")
+	if !cw.openKnown || cw.openWaitingTunnel || !cw.everAlive {
+		t.Fatalf("after open probe on formerly-live network: open=%v waiting=%v everAlive=%v",
+			cw.openKnown, cw.openWaitingTunnel, cw.everAlive)
+	}
+
+	// 4. При физическом DNS (dnsOverridden=false) следующая перепроверка снова за 3 тика (9 с).
+	for tick := 1; tick < captiveOpenDeadTicks; tick++ {
+		if act := cw.observeTunnelWithDNSLocked(false, false); act != captiveTunnelMaintainOpen {
+			t.Fatalf("post-probe dead tick %d = %v, want maintainOpen", tick, act)
+		}
+	}
+	if act := cw.observeTunnelWithDNSLocked(false, false); act != captiveTunnelRecapture {
+		t.Fatalf("post-probe 3rd dead tick = %v, want recapture (9s)", act)
+	}
+
+	// 5. Смена сети сбрасывает everAlive — на новой сети снова действует спокойное окно 60 с.
+	cw.changeNetwork("192.0.2.9", "test0", false)
+	if cw.everAlive {
+		t.Fatal("changeNetwork must reset everAlive")
+	}
+	cw.finishOpen(cw.gw, cw.iface, cw.generation, true, "успешный зонд")
+	if !cw.openWaitingTunnel {
+		t.Fatal("fresh network open probe before tunnel alive must set openWaitingTunnel")
+	}
+}
+
+func TestCaptiveRouteCleanupSerializedWithConcurrentAdd(t *testing.T) {
+	prevAdd := captiveRouteAddFn
+	prevDel := captiveRouteDeleteViaFn
+	prevFlush := flushSystemDNSCacheFn
+	t.Cleanup(func() {
+		captiveRouteAddFn = prevAdd
+		captiveRouteDeleteViaFn = prevDel
+		flushSystemDNSCacheFn = prevFlush
+	})
+	flushSystemDNSCacheFn = func() {}
+
+	const targetIP = "198.51.100.7"
+	const targetCIDR = targetIP + "/32"
+
+	// Subtest 1: removeProbeRoutes (gen 1) paused mid-delete vs concurrent
+	// changeNetwork + addAllowRoute (gen 2, same IP, new gateway).
+	t.Run("removeProbeRoutes_vs_new_epoch_add", func(t *testing.T) {
+		var mu sync.Mutex
+		installed := map[string]string{targetCIDR: "192.0.2.1"}
+		var ops []string
+		delEntered := make(chan struct{}, 1)
+		delRelease := make(chan struct{})
+
+		captiveRouteAddFn = func(cidr, gw string) bool {
+			mu.Lock()
+			installed[cidr] = gw
+			ops = append(ops, "add:"+cidr+"@"+gw)
+			mu.Unlock()
+			return true
+		}
+		captiveRouteDeleteViaFn = func(cidr, gw string) {
+			select {
+			case delEntered <- struct{}{}:
+			default:
+			}
+			<-delRelease
+			mu.Lock()
+			if installed[cidr] == gw {
+				delete(installed, cidr)
+			}
+			ops = append(ops, "del:"+cidr+"@"+gw)
+			mu.Unlock()
+		}
+
+		cw := &captiveWatcher{
+			gw: "192.0.2.1", iface: "eth0", generation: 1,
+			routes:    map[string]string{targetIP: "192.0.2.1"},
+			nrptRules: make(map[string]string),
+			stopCh:    make(chan struct{}),
+		}
+
+		remDone := make(chan struct{})
+		go func() {
+			cw.removeProbeRoutes(map[string]struct{}{}, 1)
+			close(remDone)
+		}()
+		select {
+		case <-delEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("removeProbeRoutes did not enter delete")
+		}
+
+		// Пока removeProbeRoutes держит старое удаление, приходит смена сети и
+		// добавление того же IP на новом шлюзе — они обязаны дождаться конца del.
+		changeDone := make(chan struct{})
+		go func() {
+			cw.changeNetwork("192.0.2.2", "eth1", false)
+			cw.addAllowRoute(targetIP, "192.0.2.2", 2)
+			close(changeDone)
+		}()
+		// Даём changeNetwork дойти до captiveRouteOpMu.
+		time.Sleep(25 * time.Millisecond)
+		close(delRelease)
+
+		<-remDone
+		<-changeDone
+
+		mu.Lock()
+		gotGW := installed[targetCIDR]
+		gotOps := append([]string(nil), ops...)
+		mu.Unlock()
+		if gotGW != "192.0.2.2" {
+			t.Fatalf("new epoch route lost: installed[%s]=%q ops=%v", targetCIDR, gotGW, gotOps)
+		}
+		if len(gotOps) != 2 || gotOps[0] != "del:"+targetCIDR+"@192.0.2.1" || gotOps[1] != "add:"+targetCIDR+"@192.0.2.2" {
+			t.Fatalf("unexpected op order: %v", gotOps)
+		}
+	})
+
+	// Subtest 2: old watcher clearAllow paused mid-delete vs new watcher addAllowRoute
+	// for the SAME IP and SAME gateway.
+	t.Run("clearAllow_vs_restarted_watcher_same_gw", func(t *testing.T) {
+		var mu sync.Mutex
+		installed := map[string]string{targetCIDR: "192.0.2.1"}
+		var ops []string
+		delEntered := make(chan struct{}, 1)
+		delRelease := make(chan struct{})
+
+		captiveRouteAddFn = func(cidr, gw string) bool {
+			mu.Lock()
+			installed[cidr] = gw
+			ops = append(ops, "add:"+cidr+"@"+gw)
+			mu.Unlock()
+			return true
+		}
+		captiveRouteDeleteViaFn = func(cidr, gw string) {
+			select {
+			case delEntered <- struct{}{}:
+			default:
+			}
+			<-delRelease
+			mu.Lock()
+			if installed[cidr] == gw {
+				delete(installed, cidr)
+			}
+			ops = append(ops, "del:"+cidr+"@"+gw)
+			mu.Unlock()
+		}
+
+		oldCW := &captiveWatcher{
+			gw: "192.0.2.1", iface: "eth0", generation: 1,
+			routes:    map[string]string{targetIP: "192.0.2.1"},
+			nrptRules: make(map[string]string),
+			stopCh:    make(chan struct{}),
+		}
+		newCW := &captiveWatcher{
+			gw: "192.0.2.1", iface: "eth0", generation: 1,
+			routes:    make(map[string]string),
+			nrptRules: make(map[string]string),
+			stopCh:    make(chan struct{}),
+		}
+
+		clearDone := make(chan struct{})
+		go func() {
+			oldCW.clearAllow()
+			close(clearDone)
+		}()
+		select {
+		case <-delEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("clearAllow did not enter delete")
+		}
+
+		addDone := make(chan struct{})
+		go func() {
+			newCW.addAllowRoute(targetIP, "192.0.2.1", 1)
+			close(addDone)
+		}()
+		time.Sleep(25 * time.Millisecond)
+		close(delRelease)
+
+		<-clearDone
+		<-addDone
+
+		mu.Lock()
+		gotGW := installed[targetCIDR]
+		gotOps := append([]string(nil), ops...)
+		mu.Unlock()
+		if gotGW != "192.0.2.1" {
+			t.Fatalf("new watcher route deleted by delayed old clearAllow: installed=%q ops=%v", gotGW, gotOps)
+		}
+		if len(gotOps) != 2 || gotOps[0] != "del:"+targetCIDR+"@192.0.2.1" || gotOps[1] != "add:"+targetCIDR+"@192.0.2.1" {
+			t.Fatalf("unexpected op order: %v", gotOps)
+		}
+	})
+
+	// Subtest 3: addAllowRoute paused mid-add when watcher is stopped — stale rollback
+	// deletes via exact old gateway before a new watcher can add the same IP.
+	t.Run("stale_add_rollback_serialized", func(t *testing.T) {
+		var mu sync.Mutex
+		installed := map[string]string{}
+		var ops []string
+		addEntered := make(chan struct{}, 1)
+		addRelease := make(chan struct{})
+		var firstAdd atomic.Bool
+
+		captiveRouteAddFn = func(cidr, gw string) bool {
+			if firstAdd.CompareAndSwap(false, true) {
+				addEntered <- struct{}{}
+				<-addRelease
+			}
+			mu.Lock()
+			installed[cidr] = gw
+			ops = append(ops, "add:"+cidr+"@"+gw)
+			mu.Unlock()
+			return true
+		}
+		captiveRouteDeleteViaFn = func(cidr, gw string) {
+			mu.Lock()
+			if installed[cidr] == gw {
+				delete(installed, cidr)
+			}
+			ops = append(ops, "del:"+cidr+"@"+gw)
+			mu.Unlock()
+		}
+
+		oldCW := &captiveWatcher{
+			gw: "192.0.2.1", iface: "eth0", generation: 1,
+			routes:    make(map[string]string),
+			nrptRules: make(map[string]string),
+			stopCh:    make(chan struct{}),
+		}
+		newCW := &captiveWatcher{
+			gw: "192.0.2.2", iface: "eth1", generation: 1,
+			routes:    make(map[string]string),
+			nrptRules: make(map[string]string),
+			stopCh:    make(chan struct{}),
+		}
+
+		oldAddDone := make(chan bool, 1)
+		go func() {
+			oldAddDone <- oldCW.addAllowRoute(targetIP, "192.0.2.1", 1)
+		}()
+		select {
+		case <-addEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("old addAllowRoute did not start")
+		}
+
+		// Пока old add в полёте, старый вотчер останавливается, а новый сразу добавляет тот же IP.
+		oldCW.mu.Lock()
+		close(oldCW.stopCh)
+		oldCW.mu.Unlock()
+
+		newAddDone := make(chan bool, 1)
+		go func() {
+			newAddDone <- newCW.addAllowRoute(targetIP, "192.0.2.2", 1)
+		}()
+		time.Sleep(25 * time.Millisecond)
+		close(addRelease)
+
+		if ok := <-oldAddDone; ok {
+			t.Fatal("stopped watcher addAllowRoute must return false and roll back")
+		}
+		if ok := <-newAddDone; !ok {
+			t.Fatal("new watcher addAllowRoute must succeed")
+		}
+
+		mu.Lock()
+		gotGW := installed[targetCIDR]
+		gotOps := append([]string(nil), ops...)
+		mu.Unlock()
+		if gotGW != "192.0.2.2" {
+			t.Fatalf("new watcher route lost after stale rollback: installed=%q ops=%v", gotGW, gotOps)
+		}
+		want := []string{
+			"add:" + targetCIDR + "@192.0.2.1",
+			"del:" + targetCIDR + "@192.0.2.1",
+			"add:" + targetCIDR + "@192.0.2.2",
+		}
+		if len(gotOps) != len(want) || gotOps[0] != want[0] || gotOps[1] != want[1] || gotOps[2] != want[2] {
+			t.Fatalf("unexpected op order: got %v, want %v", gotOps, want)
+		}
+	})
+}
+
+func TestResolveDomainANonZeroIDAndUDPRetry(t *testing.T) {
+	// 1. Первую датаграмму теряем, перед правильным ответом подкидываем чужой ID —
+	// второй запрос должен вернуть 192.0.2.42 с ненулевым Transaction ID.
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+
+	var seen atomic.Int32
+	var zeroID atomic.Bool
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			id := binary.BigEndian.Uint16(buf[:2])
+			if id == 0 {
+				zeroID.Store(true)
+			}
+			if seen.Add(1) == 1 {
+				// Имитируем потерю первого UDP-пакета.
+				continue
+			}
+			// Сначала пакет с чужим ID, затем корректный ответ с matching ID.
+			wrong := makeFakeDNSAResponse(buf[:n], id^0xFFFF, [4]byte{198, 51, 100, 99})
+			_, _ = pc.WriteTo(wrong, addr)
+			good := makeFakeDNSAResponse(buf[:n], id, [4]byte{192, 0, 2, 42})
+			_, _ = pc.WriteTo(good, addr)
+		}
+	}()
+
+	ips, err := resolveDomainAAddr("probe.example", pc.LocalAddr().String(), "", 2, 120*time.Millisecond)
+	if err != nil {
+		t.Fatalf("resolveDomainAAddr failed after UDP retry: %v", err)
+	}
+	if zeroID.Load() {
+		t.Fatal("DNS query used Transaction ID 0")
+	}
+	if seen.Load() != 2 {
+		t.Fatalf("expected 2 UDP queries (1 retry), got %d", seen.Load())
+	}
+	if len(ips) != 1 || ips[0].String() != "192.0.2.42" {
+		t.Fatalf("unexpected IPs: %v", ips)
+	}
+
+	// 2. NXDOMAIN не ретраится.
+	pcNX, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pcNX.Close()
+	var nxSeen atomic.Int32
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := pcNX.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			nxSeen.Add(1)
+			resp := append([]byte(nil), buf[:n]...)
+			resp[2] = 0x81
+			resp[3] = 0x83 // RCODE=3 (NXDOMAIN)
+			_, _ = pcNX.WriteTo(resp, addr)
+		}
+	}()
+	if _, err := resolveDomainAAddr("missing.example", pcNX.LocalAddr().String(), "", 2, 120*time.Millisecond); err == nil {
+		t.Fatal("expected NXDOMAIN error")
+	}
+	if nxSeen.Load() != 1 {
+		t.Fatalf("NXDOMAIN must not be retried, got %d queries", nxSeen.Load())
+	}
+}
+
+func makeFakeDNSAResponse(query []byte, id uint16, ip [4]byte) []byte {
+	resp := append([]byte(nil), query...)
+	binary.BigEndian.PutUint16(resp[0:2], id)
+	resp[2] = 0x81 // QR=1, RD=1
+	resp[3] = 0x80 // RA=1, RCODE=0
+	binary.BigEndian.PutUint16(resp[6:8], 1)
+	// Answer: pointer to offset 12 (0xC00C), TYPE=A, CLASS=IN, TTL=60, RDLENGTH=4, IP
+	resp = append(resp, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, ip[0], ip[1], ip[2], ip[3])
+	return resp
 }

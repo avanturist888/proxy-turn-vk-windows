@@ -21,6 +21,8 @@ func runRouteAdd(cidr, gateway string) bool {
 
 func runRouteDelete(cidr string) {}
 
+func runRouteDeleteVia(cidr, gateway string) {}
+
 // applyTurnHostRoute — no-op на не-Windows платформах.
 func applyTurnHostRoute(ip net.IP) {}
 

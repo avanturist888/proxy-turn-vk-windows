@@ -42,6 +42,15 @@ func isVkLoggedIn(uri string) bool {
 	return strings.Trim(path, "/") == "feed"
 }
 
+// isVkCallJoinURL — страница входа в звонок (/call/join/...) на vk.com / vk.ru.
+func isVkCallJoinURL(uri string) bool {
+	host, path, ok := vkURLParts(uri)
+	if !ok || isVkAuthHost(host) {
+		return false
+	}
+	return strings.HasPrefix(path, "/call/join/")
+}
+
 // isVkLoginURL — страница входа, подтверждения или капчи: VK просит
 // пользователя, окно нужно показать.
 func isVkLoginURL(uri string) bool {

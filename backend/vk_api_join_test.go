@@ -44,6 +44,13 @@ type fakeVK struct {
 	deviceIDs      []string
 	joinLinks      []string
 	totalRequests  int
+	anonymCalls    int
+	joinCalls      int
+	anonymFailLeft int
+	anonymFailMode string // "timeout" | "503" | "400"
+	joinFailLeft   int
+	joinFailMode   string // "timeout" | "503" | "400"
+	anonymEntered  chan struct{}
 }
 
 func newFakeVK() *fakeVK {
@@ -115,6 +122,32 @@ func (f *fakeVK) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/ok/fb.do":
 		switch r.FormValue("method") {
 		case "auth.anonymLogin":
+			f.mu.Lock()
+			f.anonymCalls++
+			failMode := ""
+			if f.anonymFailLeft > 0 {
+				f.anonymFailLeft--
+				failMode = f.anonymFailMode
+			}
+			entered := f.anonymEntered
+			f.mu.Unlock()
+			if entered != nil {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+			}
+			switch failMode {
+			case "timeout":
+				<-r.Context().Done()
+				return
+			case "503":
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			case "400":
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
 			var sd struct {
 				Version   int    `json:"version"`
 				DeviceID  string `json:"device_id"`
@@ -129,6 +162,25 @@ func (f *fakeVK) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.mu.Unlock()
 			fmt.Fprint(w, `{"session_key":"sk-1"}`)
 		case "vchat.joinConversationByLink":
+			f.mu.Lock()
+			f.joinCalls++
+			failMode := ""
+			if f.joinFailLeft > 0 {
+				f.joinFailLeft--
+				failMode = f.joinFailMode
+			}
+			f.mu.Unlock()
+			switch failMode {
+			case "timeout":
+				<-r.Context().Done()
+				return
+			case "503":
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			case "400":
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
 			if r.FormValue("session_key") != "sk-1" {
 				fmt.Fprint(w, `{"error_code":102,"error_msg":"session expired"}`)
 				return
@@ -809,5 +861,126 @@ func TestFetchVkAccountTurnCredsAuthFailureFallsBackToWebView(t *testing.T) {
 				t.Fatalf("expected fallback to wait for the VK window, got %T %v", err, err)
 			}
 		})
+	}
+}
+
+func TestVkAPIJoinRetriesTransientAnonymLoginTimeoutOnce(t *testing.T) {
+	f := newFakeVK()
+	f.anonymFailLeft = 1
+	f.anonymFailMode = "timeout"
+	j := newTestJoiner(t, f, map[string]string{"vk.ru": "remixsid=s1"})
+	j.client.Timeout = 80 * time.Millisecond
+	j.retryDelay = 5 * time.Millisecond
+
+	creds, err := j.join(context.Background(), testHash)
+	if err != nil {
+		t.Fatalf("transient anonymLogin timeout must recover on retry: %v", err)
+	}
+	if creds.User != "tu" || creds.Pass != "tp" {
+		t.Fatalf("unexpected creds: %+v", creds)
+	}
+	wt, ct, _ := f.counts()
+	f.mu.Lock()
+	ac, jc := f.anonymCalls, f.joinCalls
+	f.mu.Unlock()
+	if wt != 1 || ct != 1 || ac != 2 || jc != 1 {
+		t.Fatalf("expected callToken reuse and 1 anonymLogin retry, got wt=%d ct=%d anonym=%d join=%d", wt, ct, ac, jc)
+	}
+}
+
+func TestVkAPIJoinRetriesTransientJoin503Once(t *testing.T) {
+	f := newFakeVK()
+	f.joinFailLeft = 1
+	f.joinFailMode = "503"
+	j := newTestJoiner(t, f, map[string]string{"vk.ru": "remixsid=s1"})
+	j.retryDelay = 5 * time.Millisecond
+
+	if _, err := j.join(context.Background(), testHash); err != nil {
+		t.Fatalf("transient HTTP 503 on join must recover on retry: %v", err)
+	}
+	f.mu.Lock()
+	ac, jc := f.anonymCalls, f.joinCalls
+	f.mu.Unlock()
+	if ac != 1 || jc != 2 {
+		t.Fatalf("expected session_key reuse and 1 join retry, got anonym=%d join=%d", ac, jc)
+	}
+}
+
+func TestVkAPIJoinDoesNotRetryHTTP400(t *testing.T) {
+	f := newFakeVK()
+	f.anonymFailLeft = 2
+	f.anonymFailMode = "400"
+	j := newTestJoiner(t, f, map[string]string{"vk.ru": "remixsid=s1"})
+	j.retryDelay = 5 * time.Millisecond
+
+	_, err := j.join(context.Background(), testHash)
+	if err == nil || !strings.Contains(err.Error(), "HTTP 400") {
+		t.Fatalf("expected HTTP 400 error, got %v", err)
+	}
+	f.mu.Lock()
+	ac := f.anonymCalls
+	f.mu.Unlock()
+	if ac != 1 {
+		t.Fatalf("HTTP 400 must not be retried, got %d anonymLogin calls", ac)
+	}
+}
+
+func TestVkAPIJoinDoubleTimeoutFailsAfterOneRetry(t *testing.T) {
+	f := newFakeVK()
+	f.anonymFailLeft = 5
+	f.anonymFailMode = "timeout"
+	j := newTestJoiner(t, f, map[string]string{"vk.ru": "remixsid=s1"})
+	j.client.Timeout = 60 * time.Millisecond
+	j.retryDelay = 5 * time.Millisecond
+
+	_, err := j.join(context.Background(), testHash)
+	if err == nil || err.Error() != "anonymLogin: request timeout" {
+		t.Fatalf("expected 'anonymLogin: request timeout', got %v", err)
+	}
+	f.mu.Lock()
+	ac := f.anonymCalls
+	f.mu.Unlock()
+	if ac != 2 {
+		t.Fatalf("expected exactly 2 anonymLogin attempts (1 retry), got %d", ac)
+	}
+}
+
+func TestVkAPIJoinRetryRespectsContextCancelDuringBackoff(t *testing.T) {
+	f := newFakeVK()
+	f.anonymFailLeft = 1
+	f.anonymFailMode = "503"
+	f.anonymEntered = make(chan struct{}, 2)
+	j := newTestJoiner(t, f, map[string]string{"vk.ru": "remixsid=s1"})
+	j.retryDelay = 2 * time.Second
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := j.join(ctx, testHash)
+		done <- err
+	}()
+
+	select {
+	case <-f.anonymEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("anonymLogin did not start")
+	}
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("backoff ignored context cancellation")
+	}
+	f.mu.Lock()
+	ac := f.anonymCalls
+	f.mu.Unlock()
+	if ac != 1 {
+		t.Fatalf("cancelled backoff must not send second attempt, got %d", ac)
 	}
 }

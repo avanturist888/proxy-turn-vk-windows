@@ -32,6 +32,7 @@ const (
 	vkDefaultOKBase     = "https://calls.okcdn.ru/"
 	vkTokenTTL          = 30 * time.Minute
 	vkAPIRequestTimeout = 10 * time.Second
+	vkAPIRetryDelay     = 400 * time.Millisecond
 	// vkAPIJoinTimeout — предел всей попытки: дальше быстрее окно VK.
 	vkAPIJoinTimeout = 25 * time.Second
 	vkAPIMaxBody     = 1 << 20
@@ -79,6 +80,7 @@ type vkAPIJoiner struct {
 	apiURL        string                     // https://api.vk.ru/
 	defaultOKBase string
 	now           func() time.Time
+	retryDelay    time.Duration
 
 	// tokenLock — одно обновление токена за раз; канал, чтобы ожидание
 	// уважало ctx.
@@ -98,6 +100,7 @@ func newVkAPIJoiner(cookies func() (map[string]string, error), deviceID func(str
 		apiURL:        "https://api.vk.ru/",
 		defaultOKBase: vkDefaultOKBase,
 		now:           time.Now,
+		retryDelay:    vkAPIRetryDelay,
 		tokenLock:     make(chan struct{}, 1),
 	}
 }
@@ -334,8 +337,44 @@ func (j *vkAPIJoiner) callToken(ctx context.Context, token string) (callToken, e
 	return callToken, okEndpoint(base, j.defaultOKBase), nil
 }
 
-// post — POST формы с ответом JSON. Тело ограничено vkAPIMaxBody.
+// vkTransientError — временный транспортный или шлюзовой сбой HTTP-шага
+// (таймаут, DNS, обрыв соединения, 502/503/504), который безопасно повторить
+// один раз в пределах общего бюджета vkAPIJoinTimeout.
+type vkTransientError struct {
+	msg string
+}
+
+func (e *vkTransientError) Error() string { return e.msg }
+
+func isRetryableVkTransportError(err error) bool {
+	var te *vkTransientError
+	return errors.As(err, &te)
+}
+
+// post — POST формы с ответом JSON и одним повтором при временном
+// транспортном сбое (таймаут, обрыв keep-alive, DNS, HTTP 502/503/504).
+// Тело ограничено vkAPIMaxBody.
 func (j *vkAPIJoiner) post(ctx context.Context, endpoint string, form url.Values, headers map[string]string) (map[string]interface{}, error) {
+	out, err := j.postOnce(ctx, endpoint, form, headers)
+	if err == nil || !isRetryableVkTransportError(err) || ctx.Err() != nil {
+		return out, err
+	}
+	if j.retryDelay > 0 {
+		timer := time.NewTimer(j.retryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return j.postOnce(ctx, endpoint, form, headers)
+}
+
+func (j *vkAPIJoiner) postOnce(ctx context.Context, endpoint string, form url.Values, headers map[string]string) (map[string]interface{}, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
@@ -361,10 +400,16 @@ func (j *vkAPIJoiner) post(ctx context.Context, endpoint string, form url.Values
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errors.New("read failed")
+		return nil, &vkTransientError{msg: "read failed"}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		msg := fmt.Sprintf("HTTP %d", resp.StatusCode)
+		if resp.StatusCode == http.StatusBadGateway ||
+			resp.StatusCode == http.StatusServiceUnavailable ||
+			resp.StatusCode == http.StatusGatewayTimeout {
+			return nil, &vkTransientError{msg: msg}
+		}
+		return nil, errors.New(msg)
 	}
 	var out map[string]interface{}
 	if err := json.Unmarshal(body, &out); err != nil {
@@ -378,13 +423,13 @@ func (j *vkAPIJoiner) post(ctx context.Context, endpoint string, form url.Values
 func classifyHTTPTransportError(err error) error {
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
-		return errors.New("request timeout")
+		return &vkTransientError{msg: "request timeout"}
 	}
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
-		return errors.New("dns lookup failed")
+		return &vkTransientError{msg: "dns lookup failed"}
 	}
-	return errors.New("network error")
+	return &vkTransientError{msg: "network error"}
 }
 
 // vkResponseError — ошибка из ответа VK ({"error":{...}}) или OK

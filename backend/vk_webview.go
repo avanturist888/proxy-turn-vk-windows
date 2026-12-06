@@ -38,6 +38,11 @@ const (
 	// vkSilentGrace — сколько ждём кредов в скрытом окне, прежде чем показать
 	// его пользователю (страница звонка может ждать нажатия).
 	vkSilentGrace = 12 * time.Second
+	// vkLoginBounceGrace — задержка перед показом окна на адресе входа VK:
+	// залогиненная сессия часто проходит короткий SSO-редирект
+	// (m.vk.com → m.vk.ru → login.vk.ru → m.vk.ru/login → m.vk.ru/call/join/...),
+	// и показывать окно ради него не нужно.
+	vkLoginBounceGrace = 3 * time.Second
 	// vkLoginTimeout — предел явного входа (кнопка «Войти в VK»).
 	vkLoginTimeout = 10 * time.Minute
 	vkWindowWidth  = 800
@@ -373,9 +378,11 @@ func (s *vkWebSession) run(ctx context.Context) (turnCredsPayload, error) {
 		return none, fmt.Errorf("Navigate: %w", err)
 	}
 
-	shown := s.mode == vkModeLogin
+	winState := newVkTurnWindowState(time.Now())
+	if s.mode == vkModeLogin {
+		winState.shown = true
+	}
 	interactive := false
-	graceUntil := time.Now().Add(vkSilentGrace)
 	showInteractive := func(why string) {
 		if !interactive {
 			interactive = true
@@ -384,7 +391,7 @@ func (s *vkWebSession) run(ctx context.Context) (turnCredsPayload, error) {
 				s.onInteractive()
 			}
 		}
-		shown = true
+		winState.shown = true
 		s.show()
 	}
 
@@ -407,36 +414,109 @@ func (s *vkWebSession) run(ctx context.Context) (turnCredsPayload, error) {
 		for drained := false; !drained; {
 			select {
 			case uri := <-s.navs:
-				switch {
-				case s.mode == vkModeLogin:
+				if s.mode == vkModeLogin {
 					if isVkLoggedIn(uri) {
 						if err := s.saveSessionCookies(ctx, webview); err != nil {
 							return none, err
 						}
 						return none, nil
 					}
-				case shown && isVkLoggedIn(uri):
+					continue
+				}
+				if winState.onNav(uri, time.Now()) == vkTurnNavHideAndRejoin {
 					// Вход выполнен — прячем окно и возвращаемся к звонку.
 					// Если звонок ждёт нажатия, окно покажется снова по vkSilentGrace.
 					vkLogf("Вход в VK выполнен, открываю звонок")
-					shown = false
 					win.ShowWindow(s.hwnd, win.SW_HIDE)
-					graceUntil = time.Now().Add(vkSilentGrace)
 					if err := webview.Navigate(s.startURL); err != nil {
 						return none, fmt.Errorf("Navigate: %w", err)
 					}
-				case !shown && isVkLoginURL(uri):
-					showInteractive("страница входа")
 				}
 			default:
 				drained = true
 			}
 		}
-		if s.mode == vkModeTurn && !shown && time.Now().After(graceUntil) {
-			showInteractive("креды не пришли")
+		if s.mode == vkModeTurn {
+			if why, show := winState.dueShowReason(time.Now()); show {
+				showInteractive(why)
+			}
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+type vkTurnNavAction int
+
+const (
+	vkTurnNavNone vkTurnNavAction = iota
+	vkTurnNavHideAndRejoin
+)
+
+// vkTurnWindowState — чистая логика видимости скрытого окна звонка (vkModeTurn):
+// откладывает показ на адресах входа на vkLoginBounceGrace, чтобы короткий
+// SSO-редирект до /call/join/... не вспыхивал окном, но гарантированно
+// показывает окно, если страница остаётся на входе или креды не пришли за
+// vkSilentGrace.
+type vkTurnWindowState struct {
+	shown              bool
+	graceUntil         time.Time
+	loginPendingAt     time.Time
+	silentFeedRejoined bool
+}
+
+func newVkTurnWindowState(now time.Time) vkTurnWindowState {
+	return vkTurnWindowState{
+		graceUntil: now.Add(vkSilentGrace),
+	}
+}
+
+func (st *vkTurnWindowState) onNav(uri string, now time.Time) vkTurnNavAction {
+	if st.shown {
+		if isVkLoggedIn(uri) {
+			st.shown = false
+			st.loginPendingAt = time.Time{}
+			st.silentFeedRejoined = false
+			st.graceUntil = now.Add(vkSilentGrace)
+			return vkTurnNavHideAndRejoin
+		}
+		return vkTurnNavNone
+	}
+	switch {
+	case isVkLoginURL(uri):
+		if st.loginPendingAt.IsZero() {
+			st.loginPendingAt = now.Add(vkLoginBounceGrace)
+		}
+	case isVkCallJoinURL(uri):
+		st.loginPendingAt = time.Time{}
+	case isVkLoggedIn(uri):
+		// Быстрый автовход успел завершиться переходом на /feed внутри
+		// vkLoginBounceGrace: возвращаемся к startURL в скрытом окне (не более
+		// одного раза за скрытый цикл, чтобы редирект call→login→feed не зациклился).
+		if !st.loginPendingAt.IsZero() && !st.silentFeedRejoined {
+			st.loginPendingAt = time.Time{}
+			st.silentFeedRejoined = true
+			st.graceUntil = now.Add(vkSilentGrace)
+			return vkTurnNavHideAndRejoin
+		}
+	}
+	return vkTurnNavNone
+}
+
+func (st *vkTurnWindowState) dueShowReason(now time.Time) (string, bool) {
+	if st.shown {
+		return "", false
+	}
+	if !st.loginPendingAt.IsZero() && !now.Before(st.loginPendingAt) {
+		st.shown = true
+		st.loginPendingAt = time.Time{}
+		return "страница входа", true
+	}
+	if now.After(st.graceUntil) {
+		st.shown = true
+		st.loginPendingAt = time.Time{}
+		return "креды не пришли", true
+	}
+	return "", false
 }
 
 // addScriptAndWait регистрирует скрипт для каждой новой страницы и ждёт
