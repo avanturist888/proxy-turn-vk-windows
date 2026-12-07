@@ -2,7 +2,10 @@ package core
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net"
+	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -164,4 +167,282 @@ func TestExcludedDomainOtherTypesForwarded(t *testing.T) {
 	if calls.Load() != 0 {
 		t.Fatal("обработчик исключений вызван для HTTPS")
 	}
+}
+
+func roundTripUDPQuery(t *testing.T, network, addr, domain string, qtype uint16) []byte {
+	t.Helper()
+	c, err := net.Dial(network, addr)
+	if err != nil {
+		t.Fatalf("dial %s %s: %v", network, addr, err)
+	}
+	defer c.Close()
+	if _, err := c.Write(dnsQuery(domain, qtype)); err != nil {
+		t.Fatalf("write %s %s: %v", network, addr, err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 1500)
+	n, err := c.Read(buf)
+	if err != nil {
+		t.Fatalf("read %s %s (%s): %v", network, addr, domain, err)
+	}
+	return buf[:n]
+}
+
+func ipv6LoopbackAvailable(port int) bool {
+	c, err := net.ListenPacket("udp6", fmt.Sprintf("[::1]:%d", port))
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
+
+// На Windows wildcard-слушатель 0.0.0.0:port (например, служба ICS) перехватывает
+// локальные IPv4-запросы у dual-stack [::]:port. Явная привязка udp4 127.0.0.1:port
+// должна подниматься поверх 0.0.0.0:port и забирать все запросы на 127.0.0.1.
+func TestDNSProxyStartBindsLoopbackOverWildcard(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("wildcard 0.0.0.0 + specific 127.0.0.1 coexistence is Windows-specific")
+	}
+
+	wildcard, err := net.ListenPacket("udp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("listen wildcard: %v", err)
+	}
+	defer wildcard.Close()
+	port := wildcard.LocalAddr().(*net.UDPAddr).Port
+
+	var wildcardHits atomic.Int32
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			if _, _, rerr := wildcard.ReadFrom(buf); rerr != nil {
+				return
+			}
+			wildcardHits.Add(1)
+		}
+	}()
+
+	hasIPv6Port := ipv6LoopbackAvailable(port)
+	u := startFakeUpstream(t, ipv6OnlyTable())
+	p := newTestProxy(u)
+	if err := p.startOn(fmt.Sprintf("127.0.0.1:%d", port), fmt.Sprintf("[::1]:%d", port)); err != nil {
+		t.Fatalf("startOn 127.0.0.1:%d alongside 0.0.0.0:%d failed: %v", port, port, err)
+	}
+	defer p.Stop()
+
+	p.mu.Lock()
+	lnAddr := p.listener.LocalAddr().(*net.UDPAddr)
+	ln6 := p.listener6
+	p.mu.Unlock()
+	if !lnAddr.IP.Equal(net.IPv4(127, 0, 0, 1)) || lnAddr.Port != port {
+		t.Fatalf("listener bound %v, want 127.0.0.1:%d", lnAddr, port)
+	}
+	if hasIPv6Port {
+		if ln6 == nil {
+			t.Fatalf("[::1]:%d was free, but listener6 is nil", port)
+		}
+		ln6Addr := ln6.LocalAddr().(*net.UDPAddr)
+		if !ln6Addr.IP.Equal(net.IPv6loopback) || ln6Addr.Port != port {
+			t.Fatalf("listener6 bound %v, want [::1]:%d", ln6Addr, port)
+		}
+		respV6 := roundTripUDPQuery(t, "udp6", ln6Addr.String(), "dual.example.test", dnsTypeA)
+		_, ipV6, _ := firstA(t, respV6)
+		if !ipV6.Equal(net.IPv4(192, 0, 2, 10)) {
+			t.Fatalf("udp6 dual A = %v, want 192.0.2.10", ipV6)
+		}
+	}
+
+	respDual := roundTripUDPQuery(t, "udp4", lnAddr.String(), "dual.example.test", dnsTypeA)
+	_, ipDual, _ := firstA(t, respDual)
+	if !ipDual.Equal(net.IPv4(192, 0, 2, 10)) {
+		t.Fatalf("dual A = %v, want 192.0.2.10", ipDual)
+	}
+
+	respV6Only := roundTripUDPQuery(t, "udp4", lnAddr.String(), "ipv6only.example.test", dnsTypeA)
+	_, ipFake, _ := firstA(t, respV6Only)
+	if ipFake == nil || !fakeNet.Contains(ipFake) {
+		t.Fatalf("ipv6only A = %v, want address in %v", ipFake, fakeNet)
+	}
+
+	if hits := wildcardHits.Load(); hits != 0 {
+		t.Fatalf("wildcard 0.0.0.0 listener intercepted %d packets intended for 127.0.0.1", hits)
+	}
+
+	// Stop идемпотентен и освобождает оба сокета для повторной привязки.
+	p.Stop()
+	p.Stop()
+	rebound, err := net.ListenPacket("udp4", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatalf("127.0.0.1:%d still held after Stop: %v", port, err)
+	}
+	_ = rebound.Close()
+	if hasIPv6Port {
+		rebound6, err := net.ListenPacket("udp6", fmt.Sprintf("[::1]:%d", port))
+		if err != nil {
+			t.Fatalf("[::1]:%d still held after Stop: %v", port, err)
+		}
+		_ = rebound6.Close()
+	}
+}
+
+func TestDNSProxyStartIPv6BestEffortAndErrors(t *testing.T) {
+	u := startFakeUpstream(t, ipv6OnlyTable())
+
+	t.Run("serves_ipv4_and_optional_ipv6", func(t *testing.T) {
+		hasIPv6 := ipv6LoopbackAvailable(0)
+		p := newTestProxy(u)
+		if err := p.startOn("127.0.0.1:0", "[::1]:0"); err != nil {
+			t.Fatalf("startOn failed: %v", err)
+		}
+		defer p.Stop()
+
+		// Повторный startOn при запущенном прокси — no-op.
+		if err := p.startOn("127.0.0.1:0", "[::1]:0"); err != nil {
+			t.Fatalf("second startOn failed: %v", err)
+		}
+
+		p.mu.Lock()
+		addr4 := p.listener.LocalAddr().String()
+		var addr6 string
+		if p.listener6 != nil {
+			addr6 = p.listener6.LocalAddr().String()
+		}
+		p.mu.Unlock()
+
+		_, ip4, _ := firstA(t, roundTripUDPQuery(t, "udp4", addr4, "dual.example.test", dnsTypeA))
+		if !ip4.Equal(net.IPv4(192, 0, 2, 10)) {
+			t.Fatalf("udp4 answer = %v, want 192.0.2.10", ip4)
+		}
+		if hasIPv6 {
+			if addr6 == "" {
+				t.Fatal("IPv6 loopback [::1] is available, but listener6 is nil")
+			}
+			_, ip6, _ := firstA(t, roundTripUDPQuery(t, "udp6", addr6, "dual.example.test", dnsTypeA))
+			if !ip6.Equal(net.IPv4(192, 0, 2, 10)) {
+				t.Fatalf("udp6 answer = %v, want 192.0.2.10", ip6)
+			}
+		}
+
+		p.Stop()
+		p.mu.Lock()
+		stillOpen := p.running || p.listener != nil || p.listener6 != nil
+		p.mu.Unlock()
+		if stillOpen {
+			t.Fatal("Stop did not clear running/listener state")
+		}
+		rebound4, err := net.ListenPacket("udp4", addr4)
+		if err != nil {
+			t.Fatalf("IPv4 %s still held after Stop: %v", addr4, err)
+		}
+		_ = rebound4.Close()
+		if addr6 != "" {
+			rebound6, err := net.ListenPacket("udp6", addr6)
+			if err != nil {
+				t.Fatalf("IPv6 %s still held after Stop: %v", addr6, err)
+			}
+			_ = rebound6.Close()
+		}
+	})
+
+	t.Run("concurrent_stop_and_start_same_port", func(t *testing.T) {
+		p := newTestProxy(u)
+		// Выделяем свободные порты для IPv4 и IPv6.
+		probe4, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("probe4: %v", err)
+		}
+		addr4 := probe4.LocalAddr().String()
+		_ = probe4.Close()
+
+		var addr6 string
+		if probe6, err6 := net.ListenPacket("udp6", "[::1]:0"); err6 == nil {
+			addr6 = probe6.LocalAddr().String()
+			_ = probe6.Close()
+		}
+
+		defer p.Stop()
+		for i := 0; i < 20; i++ {
+			if err := p.startOn(addr4, addr6); err != nil {
+				t.Fatalf("iter %d initial startOn: %v", i, err)
+			}
+			var wg sync.WaitGroup
+			var startErr error
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				p.Stop()
+			}()
+			go func() {
+				defer wg.Done()
+				startErr = p.startOn(addr4, addr6)
+			}()
+			wg.Wait()
+			if startErr != nil {
+				t.Fatalf("iter %d concurrent startOn failed: %v", i, startErr)
+			}
+			p.mu.Lock()
+			running := p.running
+			has6 := p.listener6 != nil
+			p.mu.Unlock()
+			if running && addr6 != "" && !has6 {
+				t.Fatalf("iter %d concurrent startOn lost IPv6 listener %s", i, addr6)
+			}
+			p.Stop()
+		}
+	})
+
+	t.Run("ipv6_busy_still_starts_ipv4", func(t *testing.T) {
+		busy6, err := net.ListenPacket("udp6", "[::1]:0")
+		if err != nil {
+			t.Skipf("IPv6 loopback unavailable: %v", err)
+		}
+		defer busy6.Close()
+
+		p := newTestProxy(u)
+		if err := p.startOn("127.0.0.1:0", busy6.LocalAddr().String()); err != nil {
+			t.Fatalf("startOn should tolerate busy IPv6 loopback: %v", err)
+		}
+		defer p.Stop()
+
+		p.mu.Lock()
+		addr4 := p.listener.LocalAddr().String()
+		has6 := p.listener6 != nil
+		p.mu.Unlock()
+		if has6 {
+			t.Fatal("expected nil IPv6 listener when [::1] port is busy")
+		}
+		_, ip4, _ := firstA(t, roundTripUDPQuery(t, "udp4", addr4, "dual.example.test", dnsTypeA))
+		if !ip4.Equal(net.IPv4(192, 0, 2, 10)) {
+			t.Fatalf("udp4 answer = %v, want 192.0.2.10", ip4)
+		}
+	})
+
+	t.Run("ipv4_busy_fails_without_leaking_ipv6", func(t *testing.T) {
+		busy4, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("occupy 127.0.0.1: %v", err)
+		}
+		defer busy4.Close()
+
+		p := newTestProxy(u)
+		if err := p.startOn(busy4.LocalAddr().String(), "[::1]:0"); err == nil {
+			p.Stop()
+			t.Fatal("startOn succeeded despite busy 127.0.0.1 port")
+		}
+		p.mu.Lock()
+		leaked := p.running || p.listener != nil || p.listener6 != nil
+		p.mu.Unlock()
+		if leaked {
+			t.Fatal("failed startOn left running/listener state set")
+		}
+	})
+
+	t.Run("empty_ipv4_rejected", func(t *testing.T) {
+		p := newTestProxy(u)
+		if err := p.startOn("", "[::1]:0"); err == nil {
+			p.Stop()
+			t.Fatal("startOn accepted empty IPv4 address")
+		}
+	})
 }

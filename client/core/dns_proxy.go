@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"log"
@@ -12,7 +13,8 @@ import (
 	"time"
 )
 
-// dnsProxy — локальный DNS-прокси, слушающий на :53 (UDP, все интерфейсы).
+// dnsProxy — локальный DNS-прокси, слушающий на 127.0.0.1:53 (UDP, и
+// best-effort на [::1]:53).
 // Пересылает запросы на upstream DNS-серверы через WireGuard-туннель.
 //
 // Зачем: в РФ (и других странах с белыми списками) провайдер может
@@ -33,10 +35,11 @@ type dnsUpstreamConfig struct {
 }
 
 type dnsProxy struct {
-	listener net.PacketConn
-	upstream []string
-	sourceIP string
-	timeout  time.Duration
+	listener  net.PacketConn
+	listener6 net.PacketConn
+	upstream  []string
+	sourceIP  string
+	timeout   time.Duration
 
 	mu              sync.Mutex
 	running         bool
@@ -136,30 +139,56 @@ func (p *dnsProxy) selectUpstream() dnsUpstreamConfig {
 	return cfg
 }
 
-// Start запускает прокси на :53 (UDP, все интерфейсы — ловит и 127.0.0.1,
-// и [::1]). Если порт занят — возвращает ошибку.
+// Start запускает прокси на 127.0.0.1:53 (udp4 — специфичнее wildcard
+// 0.0.0.0:53 системных служб вроде Windows ICS) и best-effort на [::1]:53
+// (udp6). Если 127.0.0.1:53 занят — возвращает ошибку.
 func (p *dnsProxy) Start() error {
+	return p.startOn("127.0.0.1:53", "[::1]:53")
+}
+
+func (p *dnsProxy) startOn(addr4, addr6 string) error {
+	if addr4 == "" {
+		return fmt.Errorf("empty IPv4 listen address")
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.running {
 		return nil
 	}
-	listener, err := net.ListenPacket("udp", ":53")
+	ln4, err := net.ListenPacket("udp4", addr4)
 	if err != nil {
 		return err
 	}
-	p.listener = listener
+	var ln6 net.PacketConn
+	if addr6 != "" {
+		if l6, err6 := net.ListenPacket("udp6", addr6); err6 != nil {
+			log.Printf("[DNS] IPv6 loopback %s недоступен (%v) — работаю только на %s", addr6, err6, ln4.LocalAddr())
+		} else {
+			ln6 = l6
+		}
+	}
+	p.listener = ln4
+	p.listener6 = ln6
 	p.running = true
-	go p.serve()
+	go p.serveConn(ln4)
+	if ln6 != nil {
+		go p.serveConn(ln6)
+	}
+	listenDesc := ln4.LocalAddr().String()
+	if ln6 != nil {
+		listenDesc += ", " + ln6.LocalAddr().String()
+	}
 	if p.sourceIP != "" {
-		log.Printf("[DNS] Локальный прокси запущен на :53 (UDP), upstream: %v, sourceIP: %s", p.upstream, p.sourceIP)
+		log.Printf("[DNS] Локальный прокси запущен на %s (UDP), upstream: %v, sourceIP: %s", listenDesc, p.upstream, p.sourceIP)
 	} else {
-		log.Printf("[DNS] Локальный прокси запущен на :53 (UDP), upstream: %v", p.upstream)
+		log.Printf("[DNS] Локальный прокси запущен на %s (UDP), upstream: %v", listenDesc, p.upstream)
 	}
 	return nil
 }
 
 // Stop останавливает прокси. Безопасно вызывать многократно.
+// Удерживает p.mu до закрытия обоих сокетов, чтобы одновременный Start() на том
+// же порту не словил WSAEADDRINUSE в окне между сбросом running и Close().
 // В конце печатает финальную статистику.
 func (p *dnsProxy) Stop() {
 	p.mu.Lock()
@@ -167,16 +196,33 @@ func (p *dnsProxy) Stop() {
 	if !p.running {
 		return
 	}
-	p.listener.Close()
+	if p.listener != nil {
+		_ = p.listener.Close()
+		p.listener = nil
+	}
+	if p.listener6 != nil {
+		_ = p.listener6.Close()
+		p.listener6 = nil
+	}
 	p.running = false
 	log.Printf("[DNS] Локальный прокси остановлен. Статистика: queries=%d forwards=%d responses=%d failures=%d",
 		p.queries.Load(), p.forwards.Load(), p.responses.Load(), p.failures.Load())
 }
 
-// serve — основной цикл. На каждый запрос запускает handleQuery в горутине,
-// чтобы медленные upstream-ы не блокировали быстрые. recover() защищает
-// от паник (например, если ReadFrom вернёт неожиданный err).
+// serve — обёртка для тестов, задающих p.listener напрямую.
 func (p *dnsProxy) serve() {
+	p.mu.Lock()
+	ln := p.listener
+	p.mu.Unlock()
+	if ln != nil {
+		p.serveConn(ln)
+	}
+}
+
+// serveConn — основной цикл чтения сокета. На каждый запрос запускает
+// handleQueryOn в горутине, чтобы медленные upstream-ы не блокировали быстрые.
+// recover() защищает от паник (например, если ReadFrom вернёт неожиданный err).
+func (p *dnsProxy) serveConn(conn net.PacketConn) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[DNS] serve() panic: %v", r)
@@ -184,14 +230,14 @@ func (p *dnsProxy) serve() {
 	}()
 	buf := make([]byte, 4096)
 	for {
-		n, addr, err := p.listener.ReadFrom(buf)
+		n, addr, err := conn.ReadFrom(buf)
 		if err != nil {
 			return
 		}
 		p.queries.Add(1)
-		// Копия: buf переиспользуется следующим ReadFrom, а handleQuery
+		// Копия: buf переиспользуется следующим ReadFrom, а handleQueryOn
 		// работает параллельно.
-		go p.handleQuery(append([]byte(nil), buf[:n]...), addr)
+		go p.handleQueryOn(conn, append([]byte(nil), buf[:n]...), addr)
 	}
 }
 
@@ -210,6 +256,13 @@ func (p *dnsProxy) serve() {
 // Мы строим DNS-ответ из этих IP, чтобы клиент получил ответ сразу —
 // последующий трафик пойдёт через /32 маршрут (мимо туннеля).
 func (p *dnsProxy) handleQuery(query []byte, clientAddr net.Addr) {
+	p.mu.Lock()
+	ln := p.listener
+	p.mu.Unlock()
+	p.handleQueryOn(ln, query, clientAddr)
+}
+
+func (p *dnsProxy) handleQueryOn(listener net.PacketConn, query []byte, clientAddr net.Addr) {
 	qid := uint16(0)
 	if len(query) >= 2 {
 		qid = uint16(query[0])<<8 | uint16(query[1])
@@ -221,7 +274,6 @@ func (p *dnsProxy) handleQuery(query []byte, clientAddr net.Addr) {
 	p.mu.Lock()
 	handler := p.onExcludedDomain
 	matcher := p.isExcludedDomain
-	listener := p.listener
 	p.mu.Unlock()
 
 	// Ответ строим сами только на A и AAAA. Остальные типы (HTTPS, MX,
@@ -305,11 +357,8 @@ func (p *dnsProxy) handleQuery(query []byte, clientAddr net.Addr) {
 					}
 				}
 				p.responses.Add(1)
-				p.mu.Lock()
-				listener := p.listener
-				p.mu.Unlock()
 				if listener != nil {
-					if _, werr := listener.WriteTo(r.resp, clientAddr); werr != nil {
+					if _, werr := listener.WriteTo(r.resp, clientAddr); werr != nil && !errors.Is(werr, net.ErrClosed) {
 						log.Printf("[DNS] qid=0x%04x ответ %d байт от %s, но WriteTo %s ошибка: %v", qid, len(r.resp), r.server, clientAddr, werr)
 					}
 				}
