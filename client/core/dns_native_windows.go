@@ -61,6 +61,8 @@ var (
 	interfaceLUIDAndGUIDByAliasFn     = interfaceLUIDAndGUIDByAlias
 	readInterfaceRegistryNameServerFn = readInterfaceRegistryNameServer
 	readAdapterIPv4DNSServersFn       = readAdapterIPv4DNSServers
+	callSetInterfaceDnsSettingsFn     = callSetInterfaceDnsSettings
+	flushDNSResolverCacheFn           = flushDNSResolverCache
 )
 
 // classifyProcFindError wraps proc.Find() errors in errNativeDNSUnsupported
@@ -140,6 +142,54 @@ func normalizeIPv4Servers(servers []string) ([]string, error) {
 	return clean, nil
 }
 
+// buildDNSInterfaceSettings builds DNS_INTERFACE_SETTINGS that update only the
+// IPv4 NameServer. The returned buffer backs settings.NameServer and must be
+// kept alive until SetInterfaceDnsSettings returns.
+//
+// For "dhcp" NameServer points to an empty string L"": with
+// DNS_SETTING_NAMESERVER set, Windows 10 (builds 19041-19045) rejects a NULL
+// NameServer with ERROR_INVALID_PARAMETER, while an empty string clears the
+// static override on both Windows 10 and Windows 11.
+func buildDNSInterfaceSettings(iface string, cfg interfaceDNSConfig) (dnsInterfaceSettings, []uint16, error) {
+	var nameServerBuf []uint16
+	switch cfg.source {
+	case "dhcp":
+		nameServerBuf = []uint16{0}
+	case "static":
+		if len(cfg.servers) == 0 {
+			return dnsInterfaceSettings{}, nil, fmt.Errorf("static DNS list for %q is empty", iface)
+		}
+		clean, err := normalizeIPv4Servers(cfg.servers)
+		if err != nil {
+			return dnsInterfaceSettings{}, nil, err
+		}
+		nameServerBuf, err = windows.UTF16FromString(strings.Join(clean, ","))
+		if err != nil {
+			return dnsInterfaceSettings{}, nil, fmt.Errorf("encode DNS servers for %q: %w", iface, err)
+		}
+	default:
+		return dnsInterfaceSettings{}, nil, fmt.Errorf("unknown DNS source %q", cfg.source)
+	}
+	settings := dnsInterfaceSettings{
+		Version:    dnsInterfaceSettingsVersion1,
+		Flags:      dnsSettingNameServer,
+		NameServer: &nameServerBuf[0],
+	}
+	return settings, nameServerBuf, nil
+}
+
+// callSetInterfaceDnsSettings invokes iphlpapi.dll!SetInterfaceDnsSettings and
+// returns its Win32 error code (0 on success).
+func callSetInterfaceDnsSettings(guid *windows.GUID, settings *dnsInterfaceSettings) uintptr {
+	// On Windows amd64, a 16-byte GUID passed by value in C is passed via a
+	// hidden pointer in RCX; Settings is passed in RDX.
+	r1, _, _ := procSetInterfaceDnsSettings.Call(
+		uintptr(unsafe.Pointer(guid)),
+		uintptr(unsafe.Pointer(settings)),
+	)
+	return r1
+}
+
 // setInterfaceDNSNative updates an interface's IPv4 DNS settings in-process
 // via iphlpapi.dll!SetInterfaceDnsSettings (Windows 10 build 19041+ / Win11, amd64).
 func setInterfaceDNSNative(iface string, cfg interfaceDNSConfig) error {
@@ -150,28 +200,9 @@ func setInterfaceDNSNative(iface string, cfg interfaceDNSConfig) error {
 		return err
 	}
 
-	var nameServerBuf []uint16
-	var nameServerPtr *uint16
-	switch cfg.source {
-	case "dhcp":
-		// Passing nil NameServer with DNS_SETTING_NAMESERVER clears the static
-		// IPv4 NameServer override and reverts the interface to DHCP.
-		nameServerPtr = nil
-	case "static":
-		if len(cfg.servers) == 0 {
-			return fmt.Errorf("static DNS list for %q is empty", iface)
-		}
-		clean, err := normalizeIPv4Servers(cfg.servers)
-		if err != nil {
-			return err
-		}
-		nameServerBuf, err = windows.UTF16FromString(strings.Join(clean, ","))
-		if err != nil {
-			return fmt.Errorf("encode DNS servers for %q: %w", iface, err)
-		}
-		nameServerPtr = &nameServerBuf[0]
-	default:
-		return fmt.Errorf("unknown DNS source %q", cfg.source)
+	settings, nameServerBuf, err := buildDNSInterfaceSettings(iface, cfg)
+	if err != nil {
+		return err
 	}
 
 	_, guid, err := interfaceLUIDAndGUIDByAliasFn(iface)
@@ -179,24 +210,14 @@ func setInterfaceDNSNative(iface string, cfg interfaceDNSConfig) error {
 		return err
 	}
 
-	settings := dnsInterfaceSettings{
-		Version:    dnsInterfaceSettingsVersion1,
-		Flags:      dnsSettingNameServer,
-		NameServer: nameServerPtr,
-	}
-	// On Windows amd64, a 16-byte GUID passed by value in C is passed via a
-	// hidden pointer in RCX; Settings is passed in RDX.
-	r1, _, _ := procSetInterfaceDnsSettings.Call(
-		uintptr(unsafe.Pointer(&guid)),
-		uintptr(unsafe.Pointer(&settings)),
-	)
+	r1 := callSetInterfaceDnsSettingsFn(&guid, &settings)
 	runtime.KeepAlive(guid)
 	runtime.KeepAlive(settings)
 	runtime.KeepAlive(nameServerBuf)
 	if r1 != 0 {
 		return fmt.Errorf("SetInterfaceDnsSettings %q (source=%s): %w", iface, cfg.source, windows.Errno(r1))
 	}
-	flushDNSResolverCache()
+	flushDNSResolverCacheFn()
 	return nil
 }
 

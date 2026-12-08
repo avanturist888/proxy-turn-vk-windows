@@ -62,6 +62,216 @@ func TestNormalizeIPv4Servers(t *testing.T) {
 	}
 }
 
+// assertNameServerOnlySettings checks that settings update only the IPv4
+// NameServer and every other DNS_INTERFACE_SETTINGS field stays zero.
+func assertNameServerOnlySettings(t *testing.T, s dnsInterfaceSettings, wantNameServer string) {
+	t.Helper()
+	if s.Version != dnsInterfaceSettingsVersion1 {
+		t.Errorf("Version = %#x, want %#x", s.Version, dnsInterfaceSettingsVersion1)
+	}
+	if s.Flags != dnsSettingNameServer {
+		t.Errorf("Flags = %#x, want %#x", s.Flags, dnsSettingNameServer)
+	}
+	if s.NameServer == nil {
+		t.Fatal("NameServer is nil; Windows 10 rejects NULL with DNS_SETTING_NAMESERVER")
+	}
+	if got := windows.UTF16PtrToString(s.NameServer); got != wantNameServer {
+		t.Errorf("NameServer = %q, want %q", got, wantNameServer)
+	}
+	if s.Domain != nil || s.SearchList != nil || s.ProfileNameServer != nil {
+		t.Errorf("unexpected non-nil pointers: Domain=%v SearchList=%v ProfileNameServer=%v",
+			s.Domain, s.SearchList, s.ProfileNameServer)
+	}
+	if s.RegistrationEnabled != 0 || s.RegisterAdapterName != 0 || s.EnableLLMNR != 0 || s.QueryAdapterName != 0 {
+		t.Errorf("unexpected non-zero fields: RegistrationEnabled=%d RegisterAdapterName=%d EnableLLMNR=%d QueryAdapterName=%d",
+			s.RegistrationEnabled, s.RegisterAdapterName, s.EnableLLMNR, s.QueryAdapterName)
+	}
+}
+
+func TestBuildDNSInterfaceSettings(t *testing.T) {
+	t.Run("dhcp uses empty string NameServer not NULL", func(t *testing.T) {
+		s, buf, err := buildDNSInterfaceSettings("Ethernet", interfaceDNSConfig{source: "dhcp"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(buf) != 1 || buf[0] != 0 {
+			t.Fatalf("buf = %v, want [0]", buf)
+		}
+		if s.NameServer != &buf[0] {
+			t.Fatal("NameServer must point into the returned buffer")
+		}
+		if *s.NameServer != 0 {
+			t.Fatalf("*NameServer = %d, want 0", *s.NameServer)
+		}
+		assertNameServerOnlySettings(t, s, "")
+	})
+
+	t.Run("static single server", func(t *testing.T) {
+		s, buf, err := buildDNSInterfaceSettings("Ethernet", interfaceDNSConfig{source: "static", servers: []string{"127.0.0.1"}})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if s.NameServer != &buf[0] {
+			t.Fatal("NameServer must point into the returned buffer")
+		}
+		assertNameServerOnlySettings(t, s, "127.0.0.1")
+	})
+
+	t.Run("static multi server is trimmed and deduplicated", func(t *testing.T) {
+		s, _, err := buildDNSInterfaceSettings("Ethernet", interfaceDNSConfig{
+			source:  "static",
+			servers: []string{" 8.8.8.8 ", "1.1.1.1", "8.8.8.8"},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assertNameServerOnlySettings(t, s, "8.8.8.8,1.1.1.1")
+	})
+
+	errCases := []struct {
+		name string
+		cfg  interfaceDNSConfig
+	}{
+		{"static empty list", interfaceDNSConfig{source: "static"}},
+		{"static IPv6 server", interfaceDNSConfig{source: "static", servers: []string{"2001:4860:4860::8888"}}},
+		{"static invalid server", interfaceDNSConfig{source: "static", servers: []string{"not-an-ip"}}},
+		{"unknown source", interfaceDNSConfig{source: "manual", servers: []string{"8.8.8.8"}}},
+		{"empty source", interfaceDNSConfig{}},
+	}
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, buf, err := buildDNSInterfaceSettings("Ethernet", tc.cfg)
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if s != (dnsInterfaceSettings{}) || buf != nil {
+				t.Fatalf("on error want zero settings and nil buffer, got %+v / %v", s, buf)
+			}
+		})
+	}
+}
+
+func TestSetInterfaceDNSNativeIsolated(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skip("native DNS path is windows/amd64 only")
+	}
+	if err := findNativeDNSProc(procSetInterfaceDnsSettings); err != nil {
+		if errors.Is(err, errNativeDNSUnsupported) {
+			t.Skipf("SetInterfaceDnsSettings unavailable: %v", err)
+		}
+		t.Fatalf("findNativeDNSProc(SetInterfaceDnsSettings): %v", err)
+	}
+
+	origLUID := interfaceLUIDAndGUIDByAliasFn
+	origCall := callSetInterfaceDnsSettingsFn
+	origFlush := flushDNSResolverCacheFn
+	t.Cleanup(func() {
+		interfaceLUIDAndGUIDByAliasFn = origLUID
+		callSetInterfaceDnsSettingsFn = origCall
+		flushDNSResolverCacheFn = origFlush
+	})
+
+	testGUID := windows.GUID{Data1: 0x12345678, Data2: 0x9abc, Data3: 0xdef0}
+	interfaceLUIDAndGUIDByAliasFn = func(iface string) (uint64, windows.GUID, error) {
+		if iface != "Ethernet" {
+			t.Errorf("unexpected iface %q", iface)
+		}
+		return 42, testGUID, nil
+	}
+
+	var flushCalls int
+	flushDNSResolverCacheFn = func() { flushCalls++ }
+
+	// stubCall records what reached the syscall seam and returns r1.
+	stubCall := func(r1 uintptr, gotNameServer *string, calls *int) func(*windows.GUID, *dnsInterfaceSettings) uintptr {
+		return func(guid *windows.GUID, s *dnsInterfaceSettings) uintptr {
+			*calls++
+			if guid == nil || *guid != testGUID {
+				t.Errorf("guid = %v, want %v", guid, testGUID)
+			}
+			// Force a collection: the UTF-16 buffer must stay valid during the call.
+			runtime.GC()
+			assertNameServerOnlySettings(t, *s, *gotNameServer)
+			return r1
+		}
+	}
+
+	t.Run("dhcp passes non-nil empty string and flushes cache on success", func(t *testing.T) {
+		flushCalls = 0
+		var calls int
+		want := ""
+		callSetInterfaceDnsSettingsFn = stubCall(0, &want, &calls)
+		if err := setInterfaceDNSNative("Ethernet", interfaceDNSConfig{source: "dhcp"}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if calls != 1 || flushCalls != 1 {
+			t.Fatalf("calls=%d flushCalls=%d, want 1/1", calls, flushCalls)
+		}
+	})
+
+	t.Run("static passes server list and flushes cache on success", func(t *testing.T) {
+		flushCalls = 0
+		var calls int
+		want := "127.0.0.1"
+		callSetInterfaceDnsSettingsFn = stubCall(0, &want, &calls)
+		if err := setInterfaceDNSNative("Ethernet", interfaceDNSConfig{source: "static", servers: []string{"127.0.0.1"}}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if calls != 1 || flushCalls != 1 {
+			t.Fatalf("calls=%d flushCalls=%d, want 1/1", calls, flushCalls)
+		}
+	})
+
+	t.Run("syscall failure returns Win32 error and skips cache flush", func(t *testing.T) {
+		flushCalls = 0
+		var calls int
+		want := ""
+		callSetInterfaceDnsSettingsFn = stubCall(uintptr(windows.ERROR_INVALID_PARAMETER), &want, &calls)
+		err := setInterfaceDNSNative("Ethernet", interfaceDNSConfig{source: "dhcp"})
+		if !errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			t.Fatalf("err = %v, want ERROR_INVALID_PARAMETER", err)
+		}
+		if calls != 1 || flushCalls != 0 {
+			t.Fatalf("calls=%d flushCalls=%d, want 1/0", calls, flushCalls)
+		}
+	})
+
+	t.Run("invalid config never reaches syscall", func(t *testing.T) {
+		flushCalls = 0
+		var calls int
+		callSetInterfaceDnsSettingsFn = func(*windows.GUID, *dnsInterfaceSettings) uintptr {
+			calls++
+			return 0
+		}
+		if err := setInterfaceDNSNative("Ethernet", interfaceDNSConfig{source: "static"}); err == nil {
+			t.Fatal("expected error for empty static list")
+		}
+		if calls != 0 || flushCalls != 0 {
+			t.Fatalf("calls=%d flushCalls=%d, want 0/0", calls, flushCalls)
+		}
+	})
+
+	t.Run("interface lookup failure never reaches syscall", func(t *testing.T) {
+		flushCalls = 0
+		var calls int
+		callSetInterfaceDnsSettingsFn = func(*windows.GUID, *dnsInterfaceSettings) uintptr {
+			calls++
+			return 0
+		}
+		lookupErr := errors.New("lookup failed")
+		interfaceLUIDAndGUIDByAliasFn = func(string) (uint64, windows.GUID, error) {
+			return 0, windows.GUID{}, lookupErr
+		}
+		err := setInterfaceDNSNative("Ethernet", interfaceDNSConfig{source: "dhcp"})
+		if !errors.Is(err, lookupErr) {
+			t.Fatalf("err = %v, want %v", err, lookupErr)
+		}
+		if calls != 0 || flushCalls != 0 {
+			t.Fatalf("calls=%d flushCalls=%d, want 0/0", calls, flushCalls)
+		}
+	})
+}
+
 func TestParseRegistryNameServerList(t *testing.T) {
 	got := parseRegistryNameServerList("8.8.8.8, 1.1.1.1; 8.8.8.8  9.9.9.9 bad-entry ::1")
 	want := []string{"8.8.8.8", "1.1.1.1", "9.9.9.9"}
@@ -312,6 +522,9 @@ func TestDNSNativeDispatchAndFallback(t *testing.T) {
 }
 
 func TestGetInterfaceDNSConfigNativeMatchesLiveAdapters(t *testing.T) {
+	if os.Getenv("WDTT_LIVE_DNS_READ_TEST") == "" {
+		t.Skip("set WDTT_LIVE_DNS_READ_TEST=1 to inspect live host adapters")
+	}
 	adapters, err := listPhysicalIPv4Adapters()
 	if err != nil {
 		t.Skipf("listPhysicalIPv4Adapters: %v", err)
