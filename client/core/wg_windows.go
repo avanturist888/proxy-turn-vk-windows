@@ -195,6 +195,10 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 		return err
 	}
 
+	if err := setWindowsInterfaceMTU(actualName, cfg.mtu); err != nil {
+		log.Printf("[WG] Предупреждение: не удалось задать системный MTU %d: %v", cfg.mtu, err)
+	}
+
 	if cfg.dns != "" {
 		if err := setWindowsInterfaceDNS(actualName, cfg.dns); err != nil {
 			log.Printf("[WG] Предупреждение: не удалось задать DNS: %v", err)
@@ -516,6 +520,16 @@ func parseWireGuardConfig(raw string) (*wgConfig, error) {
 	return &cfg, nil
 }
 
+const (
+	minIPv4MTU      = 576
+	minIPv6MTU      = 1280
+	maxInterfaceMTU = 65535
+)
+
+// runNetshFn is a package-level hook so MTU configuration can be unit-tested
+// without invoking netsh or touching live network adapters.
+var runNetshFn = runNetsh
+
 func setWindowsInterfaceAddress(iface, cidr string) error {
 	ip, ipnet, err := net.ParseCIDR(cidr)
 	if err != nil {
@@ -523,6 +537,35 @@ func setWindowsInterfaceAddress(iface, cidr string) error {
 	}
 	mask := net.IP(ipnet.Mask).String()
 	return runNetsh("interface", "ipv4", "add", "address", fmt.Sprintf("name=%s", iface), fmt.Sprintf("address=%s", ip.String()), fmt.Sprintf("mask=%s", mask), "store=active")
+}
+
+// setWindowsInterfaceMTU applies the configured MTU to the Windows IPv4 and
+// IPv6 subinterfaces of the Wintun adapter. wireguard-go's tun.CreateTUN only
+// stores forcedMTU in Go memory and leaves Wintun's OS NlMtu at 65535, which
+// bypasses Windows PMTUD and causes UDP/QUIC or nested tunnels to emit
+// oversized packets. Must run before adding the default route so OS
+// route-change listeners immediately observe the configured NlMtu.
+func setWindowsInterfaceMTU(iface string, mtu int) error {
+	if strings.TrimSpace(iface) == "" {
+		return fmt.Errorf("empty interface name")
+	}
+	if mtu < minIPv4MTU || mtu > maxInterfaceMTU {
+		return fmt.Errorf("invalid MTU %d: must be in [%d, %d]", mtu, minIPv4MTU, maxInterfaceMTU)
+	}
+	ifaceArg := fmt.Sprintf("interface=%s", iface)
+	if err := runNetshFn("interface", "ipv4", "set", "subinterface", ifaceArg, fmt.Sprintf("mtu=%d", mtu), "store=active"); err != nil {
+		return fmt.Errorf("set IPv4 MTU %d on %q: %w", mtu, iface, err)
+	}
+	ipv6MTU := mtu
+	if ipv6MTU < minIPv6MTU {
+		ipv6MTU = minIPv6MTU
+	}
+	if err := runNetshFn("interface", "ipv6", "set", "subinterface", ifaceArg, fmt.Sprintf("mtu=%d", ipv6MTU), "store=active"); err != nil {
+		log.Printf("[WG] Системный IPv4 MTU интерфейса %s установлен: %d (IPv6 MTU %d пропущен: %v)", iface, mtu, ipv6MTU, err)
+		return nil
+	}
+	log.Printf("[WG] Системный MTU интерфейса %s установлен: IPv4=%d, IPv6=%d", iface, mtu, ipv6MTU)
+	return nil
 }
 
 func setWindowsInterfaceDNS(iface, dns string) error {
