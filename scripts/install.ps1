@@ -184,7 +184,11 @@ function Test-TrustedAdminPath([string]$path, [string]$stopAt) {
         if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
             return $false
         }
-        $acl = Get-Acl -LiteralPath $cur -ErrorAction Stop
+        $acl = if ($item.PSIsContainer) {
+            [System.IO.Directory]::GetAccessControl($cur)
+        } else {
+            [System.IO.File]::GetAccessControl($cur)
+        }
         $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
         if ($trustedAdminSids -notcontains $ownerSid) {
             return $false
@@ -233,7 +237,7 @@ function Get-ProgramFilesRoot([string]$path) {
 function Set-AdminOnlyDirectoryAcl([string]$dirPath) {
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
     $acl.SetSecurityDescriptorSddlForm($adminOnlyDirSddl)
-    Set-Acl -LiteralPath $dirPath -AclObject $acl
+    [System.IO.Directory]::SetAccessControl($dirPath, $acl)
 }
 
 function Remove-SystemRestoreCli {
@@ -273,7 +277,7 @@ function Resolve-SystemRestoreCli([string]$sourceCli) {
     Install-File $sourceCli $systemRestoreCliExe
     $fileAcl = New-Object System.Security.AccessControl.FileSecurity
     $fileAcl.SetSecurityDescriptorSddlForm($adminOnlyFileSddl)
-    Set-Acl -LiteralPath $systemRestoreCliExe -AclObject $fileAcl
+    [System.IO.File]::SetAccessControl($systemRestoreCliExe, $fileAcl)
     if (-not (Test-TrustedAdminPath $systemRestoreCliExe $programDataRoot)) {
         throw "Не удалось подтвердить admin-only права на $systemRestoreCliExe"
     }
