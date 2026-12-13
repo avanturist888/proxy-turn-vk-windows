@@ -3,6 +3,8 @@ package core
 import (
 	"bytes"
 	"io"
+	"os"
+	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -18,7 +20,7 @@ import (
 // CVE-2026-116591) with an error instead of panicking in DecodeAll or streaming
 // Reader mode.
 func TestZstdPatchedAgainstGHSAFpmhFrq87rj8(t *testing.T) {
-	if bi, ok := debug.ReadBuildInfo(); ok {
+	if bi, ok := debug.ReadBuildInfo(); ok && len(bi.Deps) > 0 {
 		found := ""
 		for _, dep := range bi.Deps {
 			if dep.Path == "github.com/klauspost/compress" {
@@ -31,6 +33,15 @@ func TestZstdPatchedAgainstGHSAFpmhFrq87rj8(t *testing.T) {
 		}
 		if !semverAtLeast(found, 1, 20, 2) {
 			t.Fatalf("vulnerable github.com/klauspost/compress %s (need >= v1.20.2)", found)
+		}
+	} else {
+		// Go < 1.27 omits bi.Deps in `go test` binaries; verify declared version in module go.mod.
+		found := readGoModVersion(t, filepath.Join("..", "go.mod"), "github.com/klauspost/compress")
+		if found == "" {
+			t.Fatal("github.com/klauspost/compress not found in go.mod")
+		}
+		if !semverAtLeast(found, 1, 20, 2) {
+			t.Fatalf("vulnerable github.com/klauspost/compress %s in go.mod (need >= v1.20.2)", found)
 		}
 	}
 
@@ -108,4 +119,19 @@ func semverAtLeast(v string, minMaj, minMin, minPat int) bool {
 		return min > minMin
 	}
 	return pat >= minPat
+}
+
+func readGoModVersion(t *testing.T, goModPath, modPath string) string {
+	t.Helper()
+	b, err := os.ReadFile(goModPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", goModPath, err)
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == modPath {
+			return fields[1]
+		}
+	}
+	return ""
 }
