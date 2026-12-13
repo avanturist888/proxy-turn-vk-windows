@@ -370,11 +370,13 @@ Write-Host "Установлено в $InstallDir"
 # 2. Задача планировщика: запуск с наивысшими правами без UAC, в сеансе
 #    пользователя (окно, трей, капча). Без ограничения времени работы
 #    (по умолчанию задачу снимают через 72 часа), не останавливать на
-#    батарее, обычный приоритет (по умолчанию — ниже обычного).
+#    батарее, повышенный приоритет (Priority=3, ABOVE_NORMAL_PRIORITY_CLASS —
+#    по умолчанию планировщик ставит 7 BelowNormal, из-за чего фоновые сборки
+#    могут вытеснять VPN и локальный DNS).
 $action = New-ScheduledTaskAction -Execute $guiExe -WorkingDirectory $InstallDir
 $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -Priority 4 -StartWhenAvailable
+    -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -Priority 3 -StartWhenAvailable
 Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings `
     -Description 'WDTT: запуск туннеля с правами администратора без запроса UAC' -Force | Out-Null
 Write-Host "Задача планировщика «$taskName» зарегистрирована"
