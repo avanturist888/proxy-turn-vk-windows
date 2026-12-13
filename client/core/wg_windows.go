@@ -526,9 +526,9 @@ const (
 	maxInterfaceMTU = 65535
 )
 
-// runNetshFn is a package-level hook so MTU configuration can be unit-tested
-// without invoking netsh or touching live network adapters.
+// Test hooks for interface configuration without touching live adapters.
 var runNetshFn = runNetsh
+var getIPInterfaceEntryFn = windows.GetIpInterfaceEntry
 
 func setWindowsInterfaceAddress(iface, cidr string) error {
 	ip, ipnet, err := net.ParseCIDR(cidr)
@@ -821,8 +821,28 @@ func recaptureInterfaceDNSMode(iface, gateway string, force bool) {
 	log.Printf("[DNS] DNS сети %s: %v (source=%s, оригинал для отката)", iface, cfg.servers, cfg.source)
 }
 
-func setWindowsInterfaceMetric(iface string, metric int) error {
-	return runNetsh("interface", "ipv4", "set", "interface", fmt.Sprintf("name=%s", iface), fmt.Sprintf("metric=%d", metric), "store=active")
+func setWindowsInterfaceMetric(iface string, metric uint32) error {
+	if strings.TrimSpace(iface) == "" {
+		return fmt.Errorf("empty interface name")
+	}
+	if err := runNetshFn("interface", "ipv4", "set", "interface", "interface="+iface, fmt.Sprintf("metric=%d", metric), "store=active"); err != nil {
+		return fmt.Errorf("set IPv4 metric %d on %q: %w", metric, iface, err)
+	}
+
+	// netsh can exit successfully even when it rejects a parameter.
+	// Verify the active IPv4 settings without parsing localized output.
+	luid, _, err := interfaceLUIDAndGUIDByAliasFn(iface)
+	if err != nil {
+		return fmt.Errorf("resolve %q to verify IPv4 metric: %w", iface, err)
+	}
+	row := windows.MibIpInterfaceRow{Family: windows.AF_INET, InterfaceLuid: luid}
+	if err := getIPInterfaceEntryFn(&row); err != nil {
+		return fmt.Errorf("read IPv4 metric on %q: %w", iface, err)
+	}
+	if row.Metric != metric || row.UseAutomaticMetric != 0 {
+		return fmt.Errorf("IPv4 metric on %q: got %d (automatic=%t), want manual %d", iface, row.Metric, row.UseAutomaticMetric != 0, metric)
+	}
+	return nil
 }
 
 func addWindowsDefaultRoute(iface string) error {
