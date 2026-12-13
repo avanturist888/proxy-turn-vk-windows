@@ -1,11 +1,14 @@
 import { useState, useEffect } from 'react';
-import { IconInfoCircle, IconBrandGithub, IconCopy, IconCheck, IconBolt, IconUsers, IconServer, IconClock, IconExternalLink, IconShield, IconWorld } from '@tabler/icons-react';
+import { IconInfoCircle, IconBrandGithub, IconCopy, IconCheck, IconBolt, IconUsers, IconServer, IconClock, IconExternalLink, IconShield, IconWorld, IconRefresh } from '@tabler/icons-react';
 import iconUrl from '../assets/icon.png';
 import { logStore } from '../lib/stores/logStore';
 import { settingsStore } from '../lib/store';
 import { themeStore } from '../lib/stores/themeStore';
 import { tunnelStore } from '../lib/stores/tunnelStore';
-import { IsRunning, ForceDisconnect, Version } from '../../wailsjs/go/backend/App';
+import { toastStore } from '../lib/stores/toastStore';
+import { IsRunning, ForceDisconnect, Version, GetUpdateStatus, CheckUpdateNow } from '../../wailsjs/go/backend/App';
+import { EventsOn } from '../../wailsjs/runtime/runtime';
+import { backend } from '../../wailsjs/go/models';
 
 
 // Дату ставит сборка релиза (VITE_BUILD_DATE), локально — «dev».
@@ -19,10 +22,42 @@ export default function Info() {
   const [version, setVersion] = useState('');
   const [theme, setTheme] = useState(() => themeStore.get());
   const [tunnelState, setTunnelState] = useState(() => tunnelStore.get());
+  const [updateStatus, setUpdateStatus] = useState<backend.UpdateStatus | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   useEffect(() => { Version().then(v => setVersion(v || '—')).catch(() => setVersion('—')); }, []);
   useEffect(() => themeStore.subscribe(setTheme), []);
   useEffect(() => tunnelStore.subscribe(setTunnelState), []);
+  useEffect(() => {
+    GetUpdateStatus().then(st => { if (st) setUpdateStatus(st); }).catch(() => {});
+    const off = EventsOn('update_status', (payload: unknown) => {
+      if (payload && typeof payload === 'object') {
+        setUpdateStatus(backend.UpdateStatus.createFrom(payload));
+      }
+    });
+    return () => off();
+  }, []);
+
+  const handleCheckUpdate = () => {
+    if (updateStatus?.version && (updateStatus.state === 'ready' || updateStatus.state === 'available')) {
+      window.dispatchEvent(new CustomEvent('wdtt_open_update_modal', { detail: updateStatus }));
+      return;
+    }
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    CheckUpdateNow(false).then(st => {
+      setUpdateStatus(st);
+      if (st.version && (st.state === 'ready' || st.state === 'available')) {
+        window.dispatchEvent(new CustomEvent('wdtt_open_update_modal', { detail: st }));
+      } else if (st.state === 'error') {
+        toastStore.show(st.error || 'Не удалось проверить обновления', 4000);
+      } else {
+        toastStore.show('У вас установлена последняя версия', 2500);
+      }
+    }).catch(() => {
+      toastStore.show('Не удалось проверить обновления', 3500);
+    }).finally(() => setCheckingUpdate(false));
+  };
 
   useEffect(() => {
     const update = () => {
@@ -205,6 +240,35 @@ export default function Info() {
               Дата сборки
             </span>
             <span className="if-value">{BUILD_DATE}</span>
+          </div>
+          <div className="if-row">
+            <span className="if-label">
+              <IconRefresh size={16} />
+              Обновления
+            </span>
+            <button
+              className={`if-link`}
+              style={{
+                margin: 0,
+                padding: '6px 14px',
+                fontSize: 13,
+                ...(updateStatus?.version && (updateStatus.state === 'ready' || updateStatus.state === 'available')
+                  ? { background: 'var(--accent)', color: 'var(--accent-fg)', borderColor: 'var(--accent)' }
+                  : {}),
+              }}
+              disabled={checkingUpdate || updateStatus?.state === 'downloading' || updateStatus?.state === 'applying'}
+              onClick={handleCheckUpdate}
+            >
+              {checkingUpdate || updateStatus?.state === 'checking'
+                ? 'Проверка…'
+                : updateStatus?.state === 'downloading'
+                  ? `Загрузка ${updateStatus.progress}%…`
+                  : updateStatus?.state === 'applying'
+                    ? 'Установка…'
+                    : updateStatus?.version && (updateStatus.state === 'ready' || updateStatus.state === 'available')
+                      ? `Обновить до v${updateStatus.version}`
+                      : 'Проверить'}
+            </button>
           </div>
         </div>
 

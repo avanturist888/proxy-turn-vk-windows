@@ -15,13 +15,35 @@ import (
 // startControl открывает канал управления для консольной утилиты (wdtt.exe
 // в папке cli) и выполняет отложенную просьбу «подключиться при запуске».
 func (a *App) startControl() {
+	a.startControlListener()
+	a.connectIfRequested()
+}
+
+func (a *App) startControlListener() {
+	a.controlMu.Lock()
+	if a.controlLn != nil {
+		a.controlMu.Unlock()
+		return
+	}
 	l, err := control.Listen()
 	if err != nil {
+		a.controlMu.Unlock()
 		log.Printf("[CTL] Канал управления не открыт: %v", err)
-	} else {
-		go control.Serve(l, a.handleControl)
+		return
 	}
-	a.connectIfRequested()
+	a.controlLn = l
+	a.controlMu.Unlock()
+	go control.Serve(l, a.handleControl)
+}
+
+func (a *App) stopControl() {
+	a.controlMu.Lock()
+	l := a.controlLn
+	a.controlLn = nil
+	a.controlMu.Unlock()
+	if l != nil {
+		_ = l.Close()
+	}
 }
 
 // ConnectFlag — ключ командной строки «подключиться при запуске»: с ним
@@ -237,6 +259,9 @@ func (a *App) handleControl(req control.Request) control.Response {
 			return fail("не удалось вернуть DNS: " + err.Error())
 		}
 		return ok(restoreDNSMessage(restored))
+
+	case control.CmdUpdate:
+		return a.handleControlUpdate(req)
 
 	case control.CmdQuit:
 		go func() {

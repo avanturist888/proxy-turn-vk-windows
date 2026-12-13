@@ -69,7 +69,7 @@ jobs:
         shell: pwsh
         run: |
           Push-Location client; go test ./... ; if ($LASTEXITCODE) { exit 1 }; Pop-Location
-          go test -vet=off ./backend ./control ; if ($LASTEXITCODE) { exit 1 }
+          go test -vet=off ./updater ./backend ./control ./cmd/ctl ; if ($LASTEXITCODE) { exit 1 }
 
       # «Деплой VPS» в приложении ставит на сервер встроенные deploy.sh и
       # wdtt-server. В репозитории wdtt-server — готовый бинарник без сведений
@@ -105,7 +105,7 @@ jobs:
           $j | ConvertTo-Json -Depth 10 | Set-Content wails.json -Encoding utf8
           wails build -platform windows/amd64 -clean -ldflags "-s -w -X wdtt-desktop/backend.appVersion=$v"
           if ($LASTEXITCODE) { exit 1 }
-          go build -ldflags "-s -w" -o build/bin/cli/wdtt.exe ./cmd/ctl
+          go build -ldflags "-s -w -X main.cliVersion=$v" -o build/bin/cli/wdtt.exe ./cmd/ctl
           if ($LASTEXITCODE) { exit 1 }
           New-Item -ItemType Directory -Force dist/app/cli | Out-Null
           Copy-Item build/bin/wdtt.exe dist/app/

@@ -36,18 +36,33 @@ const (
 	// CmdRestoreDNS — вернуть DNS адаптеров, оставленный аварийно завершённым
 	// процессом; приложение выполняет только при отключённом туннеле.
 	CmdRestoreDNS = "restore-dns"
+	// CmdUpdate — проверить или установить обновление приложения.
+	CmdUpdate = "update"
 )
 
 type Request struct {
-	Cmd     string `json:"cmd"`
-	Profile string `json:"profile,omitempty"`
+	Cmd        string `json:"cmd"`
+	Profile    string `json:"profile,omitempty"`
+	Prerelease bool   `json:"prerelease,omitempty"`
+	CheckOnly  bool   `json:"checkOnly,omitempty"`
+}
+
+type UpdateResult struct {
+	Available      bool   `json:"available"`
+	CurrentVersion string `json:"currentVersion,omitempty"`
+	LatestVersion  string `json:"latestVersion,omitempty"`
+	Prerelease     bool   `json:"prerelease,omitempty"`
+	Staged         bool   `json:"staged,omitempty"`
+	Applying       bool   `json:"applying,omitempty"`
+	URL            string `json:"url,omitempty"`
 }
 
 type Response struct {
-	OK      bool    `json:"ok"`
-	Error   string  `json:"error,omitempty"`
-	Message string  `json:"message,omitempty"`
-	Status  *Status `json:"status,omitempty"`
+	OK      bool          `json:"ok"`
+	Error   string        `json:"error,omitempty"`
+	Message string        `json:"message,omitempty"`
+	Status  *Status       `json:"status,omitempty"`
+	Update  *UpdateResult `json:"update,omitempty"`
 }
 
 // Состояния туннеля в Status.State.
@@ -104,6 +119,9 @@ func serveConn(c net.Conn, h Handler) {
 	if err := json.Unmarshal(line, &req); err != nil {
 		resp = Response{Error: "неверный запрос: " + err.Error()}
 	} else {
+		if req.Cmd == CmdUpdate {
+			_ = c.SetDeadline(time.Now().Add(6 * time.Minute))
+		}
 		resp = safeHandle(h, req)
 	}
 	b, _ := json.Marshal(resp)

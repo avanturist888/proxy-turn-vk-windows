@@ -15,6 +15,7 @@ import (
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"wdtt-desktop/control"
+	"wdtt-desktop/updater"
 	"wg-turn-client/core"
 )
 
@@ -41,6 +42,27 @@ type App struct {
 	stopSessionEnd func() // снимает слушатель завершения сеанса Windows
 	dnsLockMu      sync.Mutex
 	unlockDNS      func() // освобождает мьютекс DNS (держим всё время работы)
+
+	controlMu sync.Mutex
+	controlLn net.Listener
+
+	updateMu          sync.Mutex
+	updateOpMu        sync.Mutex
+	updateStatus      UpdateStatus
+	updateCancel      context.CancelFunc
+	updateNetCh       chan struct{}
+	updateNotifiedVer string
+	updateCfg         updater.Config
+	updateApplied     atomic.Bool
+	updateScheduled   atomic.Bool
+	updateTunnelUp    atomic.Bool
+	updateInitialWait time.Duration
+	updateConnectWait time.Duration
+	updateRetryWait   time.Duration
+	quitAppFn         func()
+	reconnectFn       func(profile string)
+	tunnelStateFn     func() (running bool, profile string)
+	stopTunnelFn      func()
 }
 
 var lockDNSFn = control.LockDNS
@@ -94,7 +116,7 @@ func (a *App) Startup(ctx context.Context) {
 	a.orch = NewOrchestrator(ctx, a.onTrayUpdate)
 	a.startTrayIfNeeded()
 	a.startControl()
-	go a.checkUpdateBackground()
+	a.startUpdateLoop()
 }
 
 // OnSecondInstance — приложение запустили ещё раз: показываем окно этого
@@ -124,6 +146,7 @@ func (a *App) restoreSettings() {
 // Транслирует в Windows tray (если он активен).
 func (a *App) onTrayUpdate(connected bool, rx, tx int64, workers int32) {
 	setTrayStatus(connected, rx, tx, workers)
+	a.notifyTunnelState(connected, workers)
 }
 
 // OnBeforeClose обрабатывает клик по X:
@@ -348,6 +371,8 @@ func (a *App) GetVkAuthStatus() map[string]interface{} {
 // Shutdown вызывается Wails при завершении приложения (OnShutdown).
 // Останавливает туннель (WireGuard, DNS-прокси, маршруты), если он был активен.
 func (a *App) Shutdown(ctx context.Context) {
+	a.stopUpdateLoop()
+	a.stopControl()
 	core.StopCaptiveWatcher()
 	if a.orch != nil {
 		a.orch.Stop()
@@ -415,17 +440,6 @@ func (a *App) CheckVPN() []string {
 		}
 	}
 	return found
-}
-
-// ─── Проверка обновлений ───
-
-func (a *App) checkUpdateBackground() {
-	// Небольшая задержка, чтобы приложение успело запуститься
-	time.Sleep(3 * time.Second)
-	info := a.CheckUpdate()
-	if info.Available {
-		runtime.EventsEmit(a.ctx, "update_available", info.Version, info.URL, info.Body, info.AssetURL)
-	}
 }
 
 // ─── Профили ───

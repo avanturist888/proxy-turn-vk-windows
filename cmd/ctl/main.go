@@ -8,6 +8,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,8 +25,12 @@ import (
 
 	"golang.org/x/sys/windows"
 	"wdtt-desktop/control"
+	"wdtt-desktop/updater"
 	"wg-turn-client/core"
 )
+
+// cliVersion is set via -ldflags "-X main.cliVersion=..." during release builds.
+var cliVersion = "dev"
 
 const usage = `WDTT — управление туннелем из консоли
 
@@ -41,6 +46,9 @@ const usage = `WDTT — управление туннелем из консол�
   wdtt logs [N]         последние N строк лога сессии (по умолчанию 40)
   wdtt show             показать окно
   wdtt restart          перезапустить приложение (если зависло) и подключиться
+  wdtt update [--check] [--prerelease]
+                        проверить или установить обновление с GitHub Releases
+                        (SHA-256 проверка; без лишнего UAC, если WDTT запущен)
   wdtt restore-dns [--backup-only]
                         вернуть DNS адаптеров, если приложение завершилось аварийно
                         и оставило 127.0.0.1 (нужны права администратора;
@@ -83,6 +91,8 @@ func main() {
 		code = cmdLogs(arg)
 	case "restart":
 		code = cmdRestart(arg)
+	case "update", "upd":
+		code = cmdUpdate(args)
 	case "restore-dns":
 		code = cmdRestoreDNS(args)
 	case "help", "-h", "--help", "/?":
@@ -543,7 +553,170 @@ var (
 	restoreStaleDNS           = core.RestoreStaleDNSBackupWithFallback
 	restoreStaleDNSBackupOnly = core.RestoreStaleDNSBackup
 	lockDNS                   = control.LockDNS
+	updateCfg                 = updater.Config{}
+	updateControlCall         = control.Call
+	updateGUIExe              = guiExe
+	updateGUIPIDs             = guiPIDs
 )
+
+func parseUpdateArgs(args []string) (checkOnly, prerelease bool, err error) {
+	for _, raw := range args {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "--check", "-c":
+			checkOnly = true
+		case "--prerelease", "--beta", "--pre":
+			prerelease = true
+		default:
+			return false, false, fmt.Errorf("неизвестный параметр update: %q (поддерживаются --check, --prerelease)", raw)
+		}
+	}
+	return checkOnly, prerelease, nil
+}
+
+// cmdUpdate проверяет или устанавливает обновление WDTT.
+// Когда приложение запущено — команда идёт через канал управления (без лишнего UAC).
+// Когда приложение не запущено — выполняется автономная проверка и замена файлов.
+func cmdUpdate(args []string) int {
+	checkOnly, prerelease, err := parseUpdateArgs(args)
+	if err != nil {
+		fmt.Println(err)
+		return 2
+	}
+
+	timeout := 6 * time.Minute
+	if checkOnly {
+		timeout = 30 * time.Second
+	}
+	resp, err := updateControlCall(control.Request{
+		Cmd:        control.CmdUpdate,
+		CheckOnly:  checkOnly,
+		Prerelease: prerelease,
+	}, timeout)
+	if err == nil {
+		if !resp.OK {
+			fmt.Println("Ошибка:", resp.Error)
+			return 1
+		}
+		if resp.Message != "" {
+			fmt.Println(resp.Message)
+		}
+		if checkOnly || resp.Update == nil || !resp.Update.Applying {
+			return 0
+		}
+		return waitUpdatedApp(resp.Update.LatestVersion, 45*time.Second)
+	}
+	if !errors.Is(err, control.ErrNotRunning) {
+		fmt.Println("Приложение WDTT запущено, но не ответило:", err)
+		return 1
+	}
+
+	return cmdUpdateStandalone(checkOnly, prerelease)
+}
+
+func waitUpdatedApp(targetVersion string, timeout time.Duration) int {
+	// Даём старому процессу время остановиться и запустить новый.
+	time.Sleep(1500 * time.Millisecond)
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		resp, err := updateControlCall(control.Request{Cmd: control.CmdStatus}, 3*time.Second)
+		if err == nil && resp.OK && resp.Status != nil && resp.Status.Version != "" {
+			if !updater.IsNewerVersion(resp.Status.Version, targetVersion) {
+				fmt.Printf("✓ Обновлено до версии %s\n", resp.Status.Version)
+				return 0
+			}
+		}
+		time.Sleep(time.Second)
+	}
+	fmt.Printf("Приложение не подтвердило версию %s за %s — проверьте wdtt status.\n", targetVersion, timeout)
+	return 1
+}
+
+func cmdUpdateStandalone(checkOnly, prerelease bool) int {
+	if !checkOnly {
+		if pids := updateGUIPIDs(); len(pids) > 0 {
+			fmt.Println("Обнаружен процесс wdtt.exe без ответа канала управления — сначала завершите его (wdtt restart или закрытие окна).")
+			return 1
+		}
+	}
+	exe := updateGUIExe()
+	curVer := ""
+	if exe != "" {
+		curVer = updater.ReadExeVersion(exe)
+	}
+	if curVer == "" {
+		curVer = cliVersion
+	}
+
+	cfg := updateCfg
+	if cfg.UserAgent == "" {
+		cfg.UserAgent = "WDTT-CLI/" + curVer
+	}
+	if cfg.StageRoot == "" && exe != "" {
+		cfg.StageRoot = updater.StageRootForExe(exe)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	info, err := updater.CheckRelease(ctx, cfg, curVer, prerelease)
+	if err != nil {
+		fmt.Println("Не удалось проверить обновления:", err)
+		return 1
+	}
+	if !info.Available {
+		fmt.Printf("У вас актуальная версия (%s).\n", curVer)
+		return 0
+	}
+
+	tag := info.Version
+	if info.Prerelease {
+		tag += " (pre-release)"
+	}
+	fmt.Printf("Доступно обновление: %s → %s\n", curVer, tag)
+	if checkOnly {
+		return 0
+	}
+
+	if exe == "" {
+		fmt.Println("Не удалось определить путь к wdtt.exe.")
+		return 1
+	}
+	if _, err := os.Stat(exe); err != nil {
+		fmt.Printf("Не найден %s: %v\n", exe, err)
+		return 1
+	}
+	if !updater.CanWriteDir(filepath.Dir(exe)) {
+		fmt.Printf("Нет прав на запись в %s.\n", filepath.Dir(exe))
+		if !updater.IsElevated() {
+			fmt.Println("Запустите консоль от имени администратора или обновитесь через окно WDTT.")
+		}
+		return 1
+	}
+
+	lastPct := -1
+	pending, err := updater.StageRelease(ctx, cfg, info, func(pct int) {
+		if pct != lastPct {
+			lastPct = pct
+			fmt.Printf("\rЗагрузка и проверка SHA-256: %3d%%", pct)
+		}
+	})
+	if lastPct >= 0 {
+		fmt.Println()
+	}
+	if err != nil {
+		fmt.Println("Ошибка загрузки/проверки обновления:", err)
+		return 1
+	}
+
+	updater.ClearVersionBlock(cfg, info.Version)
+	if _, err := updater.ApplyPending(cfg, exe, pending); err != nil {
+		fmt.Println("Не удалось заменить файлы:", err)
+		return 1
+	}
+	updater.ClearPending(cfg, pending.Version)
+	fmt.Printf("✓ Обновлено до версии %s (приложение не запущено — новая версия откроется при следующем старте).\n", info.Version)
+	return 0
+}
 
 // cmdRestoreDNS возвращает DNS адаптеров, оставленный аварийно завершившимся
 // процессом. Право менять DNS делится с приложением через системный мьютекс:

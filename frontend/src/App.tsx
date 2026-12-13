@@ -19,7 +19,8 @@ import type { LogLevel } from './lib/stores/logStore';
 import { EventsOn } from '../wailsjs/runtime/runtime';
 import { serverStore, selectionStore, settingsStore } from './lib/store';
 import { stripVkUrl } from './lib/utils/qwdttParser';
-import { ListProfilesMap, SetTrayEnabled, SetCloseAction, SetCloseActionPreference } from '../wailsjs/go/backend/App';
+import { ListProfilesMap, SetTrayEnabled, SetCloseAction, SetCloseActionPreference, GetUpdateStatus, InstallUpdate } from '../wailsjs/go/backend/App';
+import { backend } from '../wailsjs/go/models';
 
 function useWdttPaste() {
   useEffect(() => {
@@ -136,22 +137,70 @@ export default function App() {
   useWdttPaste();
   const [closeDialog, setCloseDialog] = useState(false);
   const [showCaptcha, setShowCaptcha] = useState(false);
-  const [updateInfo, setUpdateInfo] = useState<{ version: string; url: string } | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<backend.UpdateStatus | null>(null);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [updateSubmitting, setUpdateSubmitting] = useState(false);
 
   useEffect(() => {
     const s = settingsStore.get();
     SetTrayEnabled(s.tray);
     SetCloseActionPreference(s.closeAction);
+    GetUpdateStatus().then(st => {
+      if (st && st.version && (st.state === 'ready' || st.state === 'available')) {
+        setUpdateStatus(st);
+        if (st.state === 'ready') setShowUpdateModal(true);
+      }
+    }).catch(() => {});
   }, []);
 
   useEffect(() => {
     const off1 = EventsOn('show_close_dialog', () => setCloseDialog(true));
     const off2 = EventsOn('captcha_required', () => setShowCaptcha(true));
-    const off3 = EventsOn('update_available', (version: unknown, url: unknown) => {
-      setUpdateInfo({ version: String(version ?? ''), url: String(url ?? '') });
+    const off3 = EventsOn('update_status', (payload: unknown) => {
+      if (!payload || typeof payload !== 'object') return;
+      const st = backend.UpdateStatus.createFrom(payload);
+      setUpdateStatus(st);
     });
-    return () => { off1(); off2(); off3(); };
+    const off4 = EventsOn('update_prompt', (payload: unknown) => {
+      if (payload && typeof payload === 'object') {
+        setUpdateStatus(backend.UpdateStatus.createFrom(payload));
+      }
+      setShowUpdateModal(true);
+    });
+    const onOpenModal = (e: Event) => {
+      const detail = (e as CustomEvent<backend.UpdateStatus | undefined>).detail;
+      if (detail) setUpdateStatus(detail);
+      setShowUpdateModal(true);
+    };
+    window.addEventListener('wdtt_open_update_modal', onOpenModal);
+    return () => {
+      off1();
+      off2();
+      off3();
+      off4();
+      window.removeEventListener('wdtt_open_update_modal', onOpenModal);
+    };
   }, []);
+
+  const updateBusy = updateSubmitting ||
+    updateStatus?.state === 'checking' ||
+    updateStatus?.state === 'downloading' ||
+    updateStatus?.state === 'applying';
+
+  const handleInstallUpdate = () => {
+    if (updateBusy) return;
+    setUpdateSubmitting(true);
+    const pre = Boolean(updateStatus?.prerelease);
+    InstallUpdate(pre).catch((err: unknown) => {
+      setUpdateSubmitting(false);
+      const msg = err instanceof Error ? err.message : String(err ?? 'Ошибка обновления');
+      setUpdateStatus(prev => backend.UpdateStatus.createFrom({
+        ...(prev ?? { currentVersion: '', progress: 0, staged: false }),
+        state: 'error',
+        error: msg,
+      }));
+    });
+  };
 
   const handleCloseChoice = (action: 'hide' | 'exit', remember: boolean) => {
     setCloseDialog(false);
@@ -185,28 +234,118 @@ export default function App() {
       {showCaptcha && (
         <CaptchaSolve onClose={() => setShowCaptcha(false)} />
       )}
-      {updateInfo && (
+      {showUpdateModal && updateStatus && updateStatus.version && (
         <div style={{
           position: 'fixed', inset: 0, zIndex: 9999,
-          background: 'rgba(0,0,0,0.5)', display: 'flex',
+          background: 'rgba(0,0,0,0.55)', display: 'flex',
           alignItems: 'center', justifyContent: 'center',
-        }} onClick={() => setUpdateInfo(null)}>
+        }} onClick={() => { if (!updateBusy) setShowUpdateModal(false); }}>
           <div style={{
             background: 'var(--surface)', borderRadius: 'var(--r-card)',
-            padding: 24, maxWidth: 400, width: '90%',
-            boxShadow: '0 8px 32px rgba(0,0,0,0.3)',
+            padding: 24, maxWidth: 440, width: '92%',
+            boxShadow: '0 8px 32px rgba(0,0,0,0.35)',
             border: '1px solid var(--border)',
           }} onClick={e => e.stopPropagation()}>
-            <h3 style={{ margin: '0 0 8px', color: 'var(--text)' }}>Доступно обновление</h3>
-            <p style={{ margin: '0 0 16px', color: 'var(--text-2)', fontSize: 14 }}>
-              Версия <strong>{updateInfo.version}</strong> готова к установке.
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+              <h3 style={{ margin: 0, color: 'var(--text)', fontSize: 18 }}>Доступно обновление</h3>
+              {updateStatus.prerelease && (
+                <span style={{
+                  fontSize: 11, fontWeight: 600, padding: '2px 8px',
+                  borderRadius: 'var(--r-pill)', background: 'var(--accent-soft)', color: 'var(--accent)',
+                }}>pre-release</span>
+              )}
+            </div>
+            <p style={{ margin: '0 0 12px', color: 'var(--text-2)', fontSize: 14, lineHeight: 1.45 }}>
+              Версия <strong style={{ color: 'var(--text)' }}>v{updateStatus.version}</strong>{' '}
+              {updateStatus.staged
+                ? 'уже загружена и проверена. Нажмите «Обновить» сейчас или «Позже» — она установится сама при следующем запуске.'
+                : 'готова к установке. Приложение скачает её, проверит контрольную сумму SHA-256 и перезапустится.'}
             </p>
-            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-              <button className="sp-seg-btn" onClick={() => setUpdateInfo(null)}>Позже</button>
-              <button className="sp-seg-btn sp-seg-btn--active" onClick={() => {
-                window.open(updateInfo.url, '_blank');
-                setUpdateInfo(null);
-              }}>Скачать</button>
+            {updateStatus.body && updateStatus.body.trim() && (
+              <div style={{
+                margin: '0 0 14px', padding: '10px 12px',
+                background: 'var(--surface-2)', border: '1px solid var(--border-2)',
+                borderRadius: 'var(--r-input)', color: 'var(--text-2)',
+                fontSize: 12, lineHeight: 1.45, maxHeight: 140, overflowY: 'auto',
+                whiteSpace: 'pre-wrap',
+              }}>
+                {updateStatus.body.trim()}
+              </div>
+            )}
+            {updateBusy && (
+              <div style={{ margin: '0 0 16px' }}>
+                <div style={{
+                  height: 8, borderRadius: 999, background: 'var(--bg-2)',
+                  overflow: 'hidden', marginBottom: 8,
+                }}>
+                  <div style={{
+                    height: '100%',
+                    width: `${Math.max(4, Math.min(100, updateStatus.state === 'applying' ? 100 : updateStatus.progress))}%`,
+                    background: 'var(--accent)',
+                    transition: 'width 0.15s ease',
+                  }} />
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--text-3)' }}>
+                  {updateStatus.state === 'applying'
+                    ? 'Замена файлов и перезапуск приложения…'
+                    : updateStatus.state === 'checking'
+                      ? 'Проверка обновления…'
+                      : `Загрузка и проверка SHA-256… ${updateStatus.progress}%`}
+                </div>
+              </div>
+            )}
+            {updateStatus.state === 'error' && updateStatus.error && (
+              <div style={{
+                margin: '0 0 14px', padding: '8px 12px',
+                borderRadius: 'var(--r-input)', border: '1px solid var(--danger)',
+                color: 'var(--danger)', fontSize: 12, lineHeight: 1.4,
+              }}>
+                {updateStatus.error}
+              </div>
+            )}
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                disabled={updateBusy}
+                onClick={() => setShowUpdateModal(false)}
+                style={{
+                  padding: '9px 16px',
+                  borderRadius: 'var(--r-pill)',
+                  border: '1px solid var(--border)',
+                  background: 'var(--surface-2)',
+                  color: 'var(--text-2)',
+                  fontSize: 13,
+                  fontWeight: 600,
+                  cursor: updateBusy ? 'default' : 'pointer',
+                  opacity: updateBusy ? 0.5 : 1,
+                  fontFamily: 'Geist, sans-serif',
+                }}
+              >
+                {updateStatus.state === 'error' ? 'Закрыть' : 'Позже'}
+              </button>
+              <button
+                type="button"
+                disabled={updateBusy}
+                onClick={handleInstallUpdate}
+                style={{
+                  padding: '9px 18px',
+                  borderRadius: 'var(--r-pill)',
+                  border: '1px solid var(--accent)',
+                  background: 'var(--accent)',
+                  color: 'var(--accent-fg)',
+                  fontSize: 13,
+                  fontWeight: 600,
+                  cursor: updateBusy ? 'default' : 'pointer',
+                  opacity: updateBusy ? 0.7 : 1,
+                  fontFamily: 'Geist, sans-serif',
+                }}
+              >
+                {updateBusy
+                  ? 'Обновление…'
+                  : updateStatus.state === 'error'
+                    ? 'Повторить'
+                    : 'Обновить'}
+              </button>
             </div>
           </div>
         </div>

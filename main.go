@@ -28,6 +28,9 @@ var serverBinary []byte
 var trayIcon []byte
 
 func main() {
+	// Если процесс запущен предыдущей версией во время обновления — ждём её выхода,
+	// чтобы SingleInstanceLock и канал управления освободились без гонки.
+	backend.WaitForParentExitIfRequested(os.Args[1:])
 	// Без прав администратора туннель не поднять: передаём запуск задаче
 	// планировщика (без UAC) или уже запущенному окну.
 	backend.RequestConnectIfFlagged(os.Args[1:])
@@ -35,6 +38,11 @@ func main() {
 		return
 	}
 	backend.InstallCrashLog()
+	// Если в фоне уже скачано и проверено обновление — тихо подменяем бинарники
+	// до старта окна и VPN, и сразу запускаем новую версию.
+	if backend.ApplyPendingUpdateOnStartup(os.Args[1:]) {
+		return
+	}
 	backend.Init(deployScript, serverBinary)
 	app := backend.NewApp(trayIcon)
 
