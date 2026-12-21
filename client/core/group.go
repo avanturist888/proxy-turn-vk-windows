@@ -1091,6 +1091,7 @@ type TurnParams struct {
 	VkAuthMode   string // закреплённый за сессией режим VK-авторизации
 	accountQuota *accountHashQuota
 	cfgCoord     *configCoordinator
+	pongSeen     *atomic.Bool // общий для запуска флаг: сервер отвечает на keepalive (0xFF pong)
 }
 
 // Credentials — учетные данные TURN

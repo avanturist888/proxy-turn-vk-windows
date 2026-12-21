@@ -2,10 +2,11 @@ package core
 
 import (
 	"context"
-	"errors"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net"
 	"strings"
 	"sync"
@@ -22,10 +23,15 @@ import (
 const (
 	workerSendBuf      = 128
 	sessionReadTimeout = 30 * time.Minute // долгий простой не должен убивать сессию
+	sessionWriteTimeout = 3 * time.Second // зависшая запись не должна держать Writer полчаса
 	readBufSize        = 1600
 	socketBufSize      = 625 * 1024
 	keepaliveByte      = 0xFF // DTLS-level keepalive marker
-	keepaliveInterval  = 10 * time.Second
+	// keepaliveMinSize/keepaliveSizeSpan: переменная длина 25..44 байта
+	// совместима со старым сервером (игнорирует 0xFF любой длины) и включает
+	// ответный pong (1 байт 0xFF) на сервере ≥ v1.5.1 (игнорирующем n < 2).
+	keepaliveMinSize  = 25
+	keepaliveSizeSpan = 20 // rand.IntN(20) → итоговая длина 25..44 байта
 	// dtlsHandshakeTimeout — через relay здоровый хендшейк занимает ~0.1–0.3 с
 	// (с запасом на ретрансмиты DTLS на лоссовых сетях — несколько секунд).
 	// Бывает, что путь между конкретной аллокацией и сервером мёртв
@@ -477,9 +483,16 @@ func RunSession(
 	slot := &WorkerSlot{
 		ID:     sessionID,
 		SendCh: make(chan []byte, workerSendBuf),
+		PrioCh: make(chan []byte, prioBuf),
 	}
 	d.Register(slot)
-	defer d.Unregister(slot)
+	var unregisterOnce sync.Once
+	unregister := func() {
+		unregisterOnce.Do(func() {
+			d.Unregister(slot)
+		})
+	}
+	defer unregister()
 
 	// Proxy DTLS ↔ Dispatcher
 	var proxyWg sync.WaitGroup
@@ -490,68 +503,58 @@ func RunSession(
 	})
 	defer stopDTLS()
 
-	// live — что ушло без ответа и когда пришёл последний пакет. Writer и
-	// Reader отмечают, keepalive-горутина проверяет (см. liveness.go).
-	live := newLiveness(time.Now())
+	// live — проверка живости потока: на сервере ≥ v1.5.1 по pong (15 с),
+	// на старом сервере без pong — fallback по безответным данным (45 с).
+	live := newLivenessShared(time.Now(), tp.pongSeen)
 
-	// DTLS Keepalive + liveness: шлём ping, и если на отправленные пакеты
-	// дольше sessionDeadAfter нет ответа — закрываем сессию. Воркер
-	// переподключится с новой TURN-аллокацией.
+	// Keepalive + liveness: пакеты 25..44 Б не пишутся напрямую в dtlsConn
+	// (исключаем гонку SetWriteDeadline/Write), а ставятся в slot.PrioCh и
+	// уходят через единственную Writer-горутину.
 	go func() {
 		defer proxyWg.Done()
-		t := time.NewTicker(keepaliveInterval)
+		t := time.NewTicker(livenessTick)
 		defer t.Stop()
-		ping := []byte{keepaliveByte}
+		planner := newLivenessPlanner(live, time.Now(), sessionDeadAfter)
 		for {
 			select {
 			case <-sessCtx.Done():
 				return
-			case <-t.C:
-				if dead, silent := live.dead(time.Now(), sessionDeadAfter); dead {
-					log.Printf("[ВОРКЕР #%d] Нет ответа от сервера %.0fs — сессия мертва, переподключаемся", sessionID, silent.Seconds())
-					emitEvent(Event{Type: EventEvent, Name: "session_dead", Data: fmt.Sprintf("worker=%d silent=%.0fs", sessionID, silent.Seconds())})
+			case now := <-t.C:
+				st := planner.step(now)
+				if st.dead {
+					log.Printf("[ВОРКЕР #%d] Нет ответа от сервера %.0fs — сессия мертва, переподключаемся", sessionID, st.silent.Seconds())
+					emitEvent(Event{Type: EventEvent, Name: "session_dead", Data: fmt.Sprintf("worker=%d silent=%.0fs", sessionID, st.silent.Seconds())})
+					unregister()
 					sessCancel()
 					return
 				}
-				_ = dtlsConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				if _, err := dtlsConn.Write(ping); err != nil {
-					log.Printf("[ВОРКЕР #%d] Keepalive write failed: %v, closing session", sessionID, err)
-					sessCancel()
-					return
+				if !st.sendKeepalive {
+					continue
+				}
+				pkt := buildKeepalivePacket(deviceID)
+				select {
+				case slot.PrioCh <- pkt:
+				default:
+					putPktBuf(pkt)
 				}
 			}
 		}
 	}()
 
-	// Writer: dispatcher → DTLS
+	// Writer: dispatcher → DTLS (единственный писатель в dtlsConn; PrioCh
+	// обслуживается первым, чтобы ACK и keepalive не стояли за chunk'ом данных).
 	go func() {
 		defer proxyWg.Done()
+		defer drainWorkerSlot(slot)
 		defer sessCancel()
-		for {
-			select {
-			case <-sessCtx.Done():
-				return
-			case pkt, ok := <-slot.SendCh:
-				if !ok {
-					return
-				}
-				_ = dtlsConn.SetWriteDeadline(time.Now().Add(sessionReadTimeout))
-				_, writeErr := dtlsConn.Write(pkt)
-				if writeErr == nil {
-					live.sent(pkt, time.Now())
-				}
-				putPktBuf(pkt)
-				if writeErr != nil {
-					log.Printf("[ВОРКЕР #%d] Ошибка Writer: %v", sessionID, writeErr)
-					return
-				}
-			}
-		}
+		defer unregister()
+		runSessionWriter(sessCtx, dtlsConn, slot, live, sessionID)
 	}()
 
 	// Reader: DTLS → dispatcher
 	go func() {
 		defer proxyWg.Done()
+		defer unregister()
 		defer sessCancel()
 		for {
 			pkt := getPktBuf(2048)
@@ -569,13 +572,15 @@ func RunSession(
 				return
 			}
 
-			live.received(time.Now())
-
-			// Skip keepalive pong from server
+			// Ответ сервера на keepalive (0xFF pong): включает активную
+			// проверку живости для всех воркеров этого запуска.
 			if n == 1 && pkt[0] == keepaliveByte {
+				live.receivedPong(time.Now())
 				putPktBuf(pkt)
 				continue
 			}
+
+			live.received(time.Now())
 
 			// Отказ на AUTH: сервер следом закроет соединение.
 			if reason, denied := deniedReason(pkt[:n]); denied {
@@ -596,6 +601,7 @@ func RunSession(
 	}()
 
 	proxyWg.Wait()
+	unregister()
 	sessCancel()
 	relayWg.Wait()
 	sessionWg.Wait()
@@ -603,5 +609,80 @@ func RunSession(
 	_ = pipeB.Close()
 	log.Printf("[СЕССИЯ #%d] Завершена", sessionID)
 	return configDelivered, nil
+}
+
+// buildKeepalivePacket формирует keepalive-кадр длиной 25..44 байта:
+// 0xFF + 16 байт deviceID + добивка 0xFF. Буфер берётся из pktPool и
+// освобождается в Writer (или сразу при переполнении PrioCh).
+func buildKeepalivePacket(deviceID string) []byte {
+	size := keepaliveMinSize + rand.IntN(keepaliveSizeSpan)
+	pkt := getPktBuf(size)
+	pkt[0] = keepaliveByte
+	clear(pkt[1:17])
+	copy(pkt[1:17], deviceID)
+	for i := 17; i < size; i++ {
+		pkt[i] = keepaliveByte
+	}
+	return pkt
+}
+
+func drainWorkerSlot(slot *WorkerSlot) {
+	if slot == nil {
+		return
+	}
+	for {
+		select {
+		case p := <-slot.PrioCh:
+			putPktBuf(p)
+		default:
+			goto drainSend
+		}
+	}
+drainSend:
+	for {
+		select {
+		case p := <-slot.SendCh:
+			putPktBuf(p)
+		default:
+			return
+		}
+	}
+}
+
+func runSessionWriter(ctx context.Context, conn net.Conn, slot *WorkerSlot, live *liveness, sessionID int) {
+	for {
+		var pkt []byte
+		var ok bool
+		select {
+		case pkt, ok = <-slot.PrioCh:
+		default:
+			select {
+			case <-ctx.Done():
+				return
+			case pkt, ok = <-slot.PrioCh:
+			case pkt, ok = <-slot.SendCh:
+			}
+		}
+		if !ok {
+			return
+		}
+		if ctx.Err() != nil {
+			putPktBuf(pkt)
+			return
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(sessionWriteTimeout))
+		_, writeErr := conn.Write(pkt)
+		if writeErr == nil && live != nil {
+			live.sent(pkt, time.Now())
+		}
+		putPktBuf(pkt)
+		if writeErr != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("[ВОРКЕР #%d] Ошибка Writer: %v", sessionID, writeErr)
+			return
+		}
+	}
 }
 

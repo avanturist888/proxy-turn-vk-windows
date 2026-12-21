@@ -218,6 +218,7 @@ func (c *Core) Start(ctx context.Context) (<-chan Event, error) {
 		VkAuthMode:   sessionMode,
 		accountQuota: accountQuota,
 		cfgCoord:     &configCoordinator{},
+		pongSeen:     new(atomic.Bool),
 	}
 
 	// Слушаем с retry (5 попыток по 1с) на случай если старый процесс
