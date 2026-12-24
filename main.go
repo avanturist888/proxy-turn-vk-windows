@@ -38,6 +38,7 @@ func main() {
 		return
 	}
 	backend.InstallCrashLog()
+	backend.InstallStartupLog()
 	// Если в фоне уже скачано и проверено обновление — тихо подменяем бинарники
 	// до старта окна и VPN, и сразу запускаем новую версию.
 	if backend.ApplyPendingUpdateOnStartup(os.Args[1:]) {

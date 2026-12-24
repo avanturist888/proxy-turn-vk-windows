@@ -62,7 +62,7 @@ type App struct {
 	quitAppFn         func()
 	reconnectFn       func(profile string)
 	tunnelStateFn     func() (running bool, profile string)
-	stopTunnelFn      func()
+	stopTunnelFn      func() bool
 }
 
 var lockDNSFn = control.LockDNS
@@ -94,6 +94,7 @@ func NewApp(trayIcon []byte) *App {
 // и регистрируем трей (если включён).
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
+	log.Printf("[APP] Запуск: версия %s, pid %d", appVersion, os.Getpid())
 	// Мьютекс DNS держим всё время работы: «wdtt restore-dns» видит, что
 	// приложение запущено, и не трогает адаптеры в обход него. Если консоль
 	// как раз возвращает DNS — дожидаемся её. Без владения мьютексом
@@ -105,6 +106,7 @@ func (a *App) Startup(ctx context.Context) {
 	} else {
 		log.Printf("[DNS] Мьютекс DNS не получен: %v", lockErr)
 	}
+	log.Printf("[APP] Проверка резервной копии DNS завершена")
 	// При выключении/перезагрузке ОС обычное отключение не успевает вернуть
 	// DNS. Restart Manager (ENDSESSION_CLOSEAPP) просит само приложение
 	// закрыться — выходим без вопроса о закрытии и без ухода в трей.
@@ -116,6 +118,7 @@ func (a *App) Startup(ctx context.Context) {
 	a.orch = NewOrchestrator(ctx, a.onTrayUpdate)
 	a.startTrayIfNeeded()
 	a.startControl()
+	log.Printf("[APP] Канал управления и подключение при запуске обработаны")
 	a.startUpdateLoop()
 }
 
@@ -285,7 +288,11 @@ func (a *App) Disconnect() { a.orch.Stop() }
 
 // ForceDisconnect — принудительный сброс состояния (если сессия зависла).
 func (a *App) ForceDisconnect() {
-	a.orch.Stop()
+	if !a.orch.Stop() {
+		// О завершении сообщит сама сессия, когда закончит снятие.
+		runtime.EventsEmit(a.ctx, "log", "WARN", "Туннель ещё снимается — подождите")
+		return
+	}
 	runtime.EventsEmit(a.ctx, "state_changed", "disconnected")
 	runtime.EventsEmit(a.ctx, "log", "WARN", "Принудительный сброс состояния туннеля")
 }
@@ -371,11 +378,12 @@ func (a *App) GetVkAuthStatus() map[string]interface{} {
 // Shutdown вызывается Wails при завершении приложения (OnShutdown).
 // Останавливает туннель (WireGuard, DNS-прокси, маршруты), если он был активен.
 func (a *App) Shutdown(ctx context.Context) {
+	log.Printf("[APP] Завершение работы")
 	a.stopUpdateLoop()
 	a.stopControl()
 	core.StopCaptiveWatcher()
-	if a.orch != nil {
-		a.orch.Stop()
+	if a.orch != nil && !a.orch.Stop() {
+		log.Printf("[APP] Туннель не успел сняться до выхода")
 	}
 	// Слушатель живёт до конца отключения: завершение сеанса ОС может
 	// прийти, пока туннель ещё снимается.
@@ -389,6 +397,7 @@ func (a *App) Shutdown(ctx context.Context) {
 	if unlock != nil {
 		unlock()
 	}
+	log.Printf("[APP] Завершение работы: готово")
 }
 
 func (a *App) startTrayIfNeeded() {

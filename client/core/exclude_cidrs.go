@@ -37,6 +37,12 @@ var dnsExcludeIPs = []string{
 	"149.112.112.112", // Quad9 (вторичный)
 }
 
+// Подменяются в тестах, чтобы не трогать живую таблицу маршрутов.
+var (
+	routeAddFn         = runRouteAdd
+	routeDeleteBatchFn = runRouteDeleteBatch
+)
+
 // excludedRoutesMu защищает список уже добавленных маршрутов, чтобы teardown
 // удалил ровно то, что добавили, и не трогал ничего лишнего.
 var (
@@ -68,7 +74,7 @@ func applyExcludeRoutes(gateway, ifaceName string) {
 	defer excludedRoutesMu.Unlock()
 
 	addRoute := func(cidr string) {
-		if runRouteAdd(cidr, gateway) {
+		if routeAddFn(cidr, gateway) {
 			excludedRoutes = append(excludedRoutes, cidr)
 		}
 	}
@@ -88,10 +94,8 @@ func removeExcludeRoutes() {
 	excludedRoutes = nil
 	excludedRoutesMu.Unlock()
 
-	for _, cidr := range cidrs {
-		runRouteDelete(cidr)
-	}
 	if len(cidrs) > 0 {
+		routeDeleteBatchFn(cidrs)
 		log.Printf("[EXCL] Удалено %d exclude-маршрутов", len(cidrs))
 	}
 }

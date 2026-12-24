@@ -58,3 +58,16 @@ func TestExcludeCIDRsValidAndNoPublicDNS(t *testing.T) {
 		}
 	}
 }
+
+func TestExcludeRoutesRemovedInOneBatch(t *testing.T) {
+	r := stubRouteOps(t)
+	applyExcludeRoutes("192.0.2.1", "test")
+	removeExcludeRoutes()
+	removeExcludeRoutes() // удалять больше нечего
+	if len(r.added) != len(vkExcludeCIDRs) {
+		t.Errorf("добавлено %d, want %d", len(r.added), len(vkExcludeCIDRs))
+	}
+	if len(r.batches) != 1 || len(r.batches[0]) != len(vkExcludeCIDRs) {
+		t.Errorf("batches = %v", r.batches)
+	}
+}

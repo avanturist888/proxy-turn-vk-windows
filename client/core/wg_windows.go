@@ -130,15 +130,18 @@ func base64ToHex(b64 string) (string, error) {
 	return hex.EncodeToString(decoded), nil
 }
 
-// teardownWindowsWireGuard убирает всё, что наставил SetupWindowsWireGuard:
-// исключающие маршруты, default route, IP-адрес, локальный DNS-прокси
-// и TUN-устройство. Безопасна к повторному вызову и конкурентному вызову.
-// Используем mutex + nil-guarded function вместо sync.Once, потому что
-// sync.Once нельзя безопасно реинициализировать (Do после повторного
-// присвоения переменной — data race по спецификации Go).
+// wgTeardownFn убирает всё, что наставил SetupWindowsWireGuard: исключающие
+// маршруты, default route, IP-адрес, локальный DNS-прокси и TUN-устройство.
+// Выполняется один раз за подъём. wgSetupDone и wgTeardownDone не nil, пока идёт
+// подъём или снятие, и закрываются по его окончании: подъём и снятие никогда не
+// идут одновременно. Используем mutex + nil-guarded function вместо
+// sync.Once, потому что sync.Once нельзя безопасно реинициализировать (Do
+// после повторного присвоения переменной — data race по спецификации Go).
 var (
-	wgTeardownMu sync.Mutex
-	wgTeardownFn func()
+	wgTeardownMu   sync.Mutex
+	wgTeardownFn   func()
+	wgSetupDone    chan struct{}
+	wgTeardownDone chan struct{}
 )
 
 // globalDNSProxy и originalDNSByIf управляют локальным DNS-прокси на
@@ -168,6 +171,11 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 	if cfg.mtu <= 0 {
 		cfg.mtu = 1280
 	}
+
+	// Прежний туннель может ещё сниматься: новый адаптер с тем же именем и
+	// GUID нельзя создавать, пока старый не убран. А начатое во время подъёма
+	// снятие дождётся его конца.
+	defer beginWGSetup()()
 
 	if err := ensureWintunDLL(); err != nil {
 		return err
@@ -291,74 +299,6 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 		return fmt.Errorf("Up: %w", err)
 	}
 
-	// Регистрируем teardown. Делаем это ПОСЛЕ успешного Up(), чтобы при ошибке
-	// выше маршруты не остались без устройства.
-	wgTeardownMu.Lock()
-	wgTeardownFn = func() {
-		wgTeardownMu.Lock()
-		if wgTeardownFn == nil {
-			wgTeardownMu.Unlock()
-			return // уже отработали
-		}
-		wgTeardownFn = nil
-		wgTeardownMu.Unlock()
-
-		log.Printf("[WG] Teardown интерфейса %s...", actualName)
-		// Останавливаем route guard, чтобы он не переставлял маршруты
-		// параллельно с их удалением.
-		stopRouteGuard()
-		// Состояние captive-вотчера и его allow-правила переживают WG-teardown.
-		// Сначала останавливаем DNS-прокси и возвращаем оригинальный DNS,
-		// чтобы приложения не потеряли резолв после удаления туннеля.
-		dnsProxyMu.Lock()
-		if globalDNSProxy != nil {
-			globalDNSProxy.Stop()
-			globalDNSProxy = nil
-		}
-		dnsProxyMu.Unlock()
-		// Восстановление DNS и снятие флага — под dnsConfigMu, чтобы
-		// запоздавший applyDNSOverride вотчера не втиснул 127.0.0.1 после
-		// восстановления (порядок блокировок: dnsConfigMu → dnsProxyMu).
-		dnsConfigMu.Lock()
-		dnsProxyMu.Lock()
-		for iface, orig := range originalDNSByIf {
-			if err := restoreInterfaceDNSChecked(iface, orig); err != nil {
-				// Резервная копия остаётся: откат повторится при следующем
-				// запуске приложения или через «wdtt restore-dns».
-				log.Printf("[DNS] Не удалось восстановить DNS на %s: %v", iface, err)
-			} else {
-				dropDNSBackup(iface)
-			}
-			delete(originalDNSByIf, iface)
-			delete(dnsOverrideActiveByIf, iface)
-		}
-		dnsProxyMu.Unlock()
-		dnsConfigMu.Unlock()
-		_ = hiddenCmd("ipconfig", "/flushdns").Run()
-
-		// Останавливаем domain excluder (удаляет все /32 маршруты).
-		if activeDomainExcluder != nil {
-			activeDomainExcluder.Stop()
-			dnsProxyMu.Lock()
-			activeDomainExcluder = nil
-			dnsProxyMu.Unlock()
-		}
-
-		wgDev.Close()
-		cleanupWintunAdapters(actualName)
-		// Сначала убираем exclude-маршруты, чтобы вернуть трафик в норму,
-		// даже если удаление TUN/default route по какой-то причине отвалится.
-		removeExcludeRoutes()
-		rt.mu.Lock()
-		turnIface := rt.turnIface
-		rt.mu.Unlock()
-		rt.removeTurnRoutes(turnIface)
-		_ = runNetsh("interface", "ipv4", "delete", "route", "0.0.0.0/0", actualName, "0.0.0.0", "store=active")
-		_ = runNetsh("interface", "ipv4", "delete", "address", fmt.Sprintf("name=%s", actualName), fmt.Sprintf("address=%s", cfg.address), "store=active")
-		log.Printf("[WG] Teardown завершён")
-	}
-	wgTeardownMu.Unlock()
-
 	// Если задан customDNS — поднимаем локальный DNS-прокси на 127.0.0.1:53
 	// и подменяем системный DNS на 127.0.0.1. Так приложения резолвят через
 	// наш прокси (провайдер не может перехватить localhost), а прокси ходит
@@ -433,17 +373,118 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 	// Мониторим смену физического шлюза/интерфейса и переставляем исключения.
 	startRouteGuard(rt)
 
+	// Регистрируем teardown последним, когда подняты прокси, excluder, DNS и
+	// route guard: снятие, начатое раньше, пропустило бы их.
+	wgTeardownMu.Lock()
+	wgTeardownFn = func() {
+		log.Printf("[WG] Teardown интерфейса %s...", actualName)
+		// Останавливаем route guard, чтобы он не переставлял маршруты
+		// параллельно с их удалением.
+		stopRouteGuard()
+		// Состояние captive-вотчера и его allow-правила переживают WG-teardown.
+		// Сначала останавливаем DNS-прокси и возвращаем оригинальный DNS,
+		// чтобы приложения не потеряли резолв после удаления туннеля.
+		dnsProxyMu.Lock()
+		if globalDNSProxy != nil {
+			globalDNSProxy.Stop()
+			globalDNSProxy = nil
+		}
+		dnsProxyMu.Unlock()
+		// Восстановление DNS и снятие флага — под dnsConfigMu, чтобы
+		// запоздавший applyDNSOverride вотчера не втиснул 127.0.0.1 после
+		// восстановления (порядок блокировок: dnsConfigMu → dnsProxyMu).
+		dnsConfigMu.Lock()
+		dnsProxyMu.Lock()
+		for iface, orig := range originalDNSByIf {
+			if err := restoreInterfaceDNSChecked(iface, orig); err != nil {
+				// Резервная копия остаётся: откат повторится при следующем
+				// запуске приложения или через «wdtt restore-dns».
+				log.Printf("[DNS] Не удалось восстановить DNS на %s: %v", iface, err)
+			} else {
+				dropDNSBackup(iface)
+			}
+			delete(originalDNSByIf, iface)
+			delete(dnsOverrideActiveByIf, iface)
+		}
+		dnsProxyMu.Unlock()
+		dnsConfigMu.Unlock()
+		flushDNSResolverCacheFn()
+
+		// Останавливаем domain excluder (удаляет все /32 маршруты).
+		if activeDomainExcluder != nil {
+			activeDomainExcluder.Stop()
+			dnsProxyMu.Lock()
+			activeDomainExcluder = nil
+			dnsProxyMu.Unlock()
+		}
+
+		wgDev.Close()
+		cleanupWintunAdapters(actualName)
+		// Сначала убираем exclude-маршруты, чтобы вернуть трафик в норму,
+		// даже если удаление TUN/default route по какой-то причине отвалится.
+		removeExcludeRoutes()
+		rt.closeTurnRoutes()
+		_ = runNetsh("interface", "ipv4", "delete", "route", "0.0.0.0/0", actualName, "0.0.0.0", "store=active")
+		_ = runNetsh("interface", "ipv4", "delete", "address", fmt.Sprintf("name=%s", actualName), fmt.Sprintf("address=%s", cfg.address), "store=active")
+		log.Printf("[WG] Teardown завершён")
+	}
+	wgTeardownMu.Unlock()
+
 	return nil
 }
 
 // TeardownWindowsWireGuard убирает WireGuard-интерфейс и все маршруты.
-// Безопасно вызывать многократно и из любого места (включая defer).
+// Безопасно вызывать многократно и из любого места (включая defer). Если
+// подъём или снятие уже идёт в другом вызове — дожидается его окончания.
 func TeardownWindowsWireGuard() {
-	wgTeardownMu.Lock()
+	lockWGIdle()
 	fn := wgTeardownFn
+	if fn == nil {
+		wgTeardownMu.Unlock()
+		return
+	}
+	wgTeardownFn = nil
+	end := beginWGOpLocked(&wgTeardownDone)
 	wgTeardownMu.Unlock()
-	if fn != nil {
-		fn()
+	defer end()
+	fn()
+}
+
+// beginWGSetup дожидается конца идущего подъёма или снятия и отмечает начало
+// нового подъёма. Возвращённую функцию вызывают по его окончании.
+func beginWGSetup() (end func()) {
+	lockWGIdle()
+	defer wgTeardownMu.Unlock()
+	return beginWGOpLocked(&wgSetupDone)
+}
+
+// lockWGIdle захватывает wgTeardownMu, когда не идёт ни подъём, ни снятие.
+func lockWGIdle() {
+	wgTeardownMu.Lock()
+	for {
+		busy := wgSetupDone
+		if busy == nil {
+			busy = wgTeardownDone
+		}
+		if busy == nil {
+			return
+		}
+		wgTeardownMu.Unlock()
+		<-busy
+		wgTeardownMu.Lock()
+	}
+}
+
+// beginWGOpLocked отмечает операцию в slot. end вызывают через defer: и при
+// панике ожидающие не должны зависнуть. Вызывать под wgTeardownMu.
+func beginWGOpLocked(slot *chan struct{}) (end func()) {
+	done := make(chan struct{})
+	*slot = done
+	return func() {
+		wgTeardownMu.Lock()
+		*slot = nil
+		wgTeardownMu.Unlock()
+		close(done)
 	}
 }
 
@@ -994,24 +1035,6 @@ func runRouteAdd(cidr, gateway string) bool {
 		return false
 	}
 	return true
-}
-
-// runRouteDelete удаляет ранее добавленный маршрут. Ошибки игнорируются
-// (маршрут мог быть удалён вручную или не существовать).
-func runRouteDelete(cidr string) {
-	cmd := hiddenCmd("route", "delete", cidr)
-	_ = cmd.Run()
-}
-
-// runRouteDeleteVia удаляет ранее добавленный маршрут через конкретный шлюз
-// (если gateway пуст — удаляет по префиксу).
-func runRouteDeleteVia(cidr, gateway string) {
-	if gateway != "" {
-		cmd := hiddenCmd("route", "delete", cidr, gateway)
-		_ = cmd.Run()
-		return
-	}
-	runRouteDelete(cidr)
 }
 
 func ensureWintunDLL() error {

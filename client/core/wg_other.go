@@ -23,6 +23,10 @@ func runRouteDelete(cidr string) {}
 
 func runRouteDeleteVia(cidr, gateway string) {}
 
+func runRouteDeleteBatch(cidrs []string) {}
+
+func runRouteDeleteBatchVia(cidrs []string, gateway string) {}
+
 // applyTurnHostRoute — no-op на не-Windows платформах.
 func applyTurnHostRoute(ip net.IP) {}
 

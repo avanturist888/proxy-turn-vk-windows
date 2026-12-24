@@ -297,9 +297,32 @@ function Find-TrustedUninstallCli {
     return $null
 }
 
-function Stop-RunningWdttAndWait {
+# Закрывает запущенный WDTT. Сначала просит его выйти самому (`wdtt quit` ждёт,
+# пока снимутся туннель, маршруты и DNS). Утилита могла и быстро вернуть ошибку,
+# пока приложение ещё завершается, поэтому принудительно снимает процесс, только
+# если он остался спустя $GraceSeconds от начала.
+function Stop-RunningWdttAndWait([string]$quitCli, [int]$GraceSeconds = 25) {
     $procs = @(Get-OtherWdtt)
+    if ($procs.Count -gt 0) {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        if ($quitCli -and (Test-Path -LiteralPath $quitCli)) {
+            Write-Host 'Закрываю запущенный WDTT…'
+            # Out-Host: вывод утилиты не должен попасть в результат функции.
+            try {
+                & $quitCli quit | Out-Host
+                # Код 2 — прежняя утилита без команды quit: хотя бы отключаем туннель.
+                # Её stop мог вернуться до конца снятия — ожидание ниже нужно и тут.
+                if ($LASTEXITCODE -eq 2) { & $quitCli stop | Out-Host }
+            } catch { Write-Host "wdtt quit: $_" }
+            $procs = @(Get-OtherWdtt)
+        }
+        while ($procs.Count -gt 0 -and $sw.Elapsed.TotalSeconds -lt $GraceSeconds) {
+            Start-Sleep -Milliseconds 500
+            $procs = @(Get-OtherWdtt)
+        }
+    }
     foreach ($p in $procs) {
+        Write-Host "Останавливаю принудительно $($p.ExecutablePath) (PID $($p.ProcessId))"
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
     }
     if ($procs.Count -gt 0) {
@@ -314,7 +337,8 @@ function Stop-RunningWdttAndWait {
 }
 
 if ($Uninstall) {
-    if (-not (Stop-RunningWdttAndWait)) {
+    # Права администратора — только доверенной утилите.
+    if (-not (Stop-RunningWdttAndWait (Find-TrustedUninstallCli))) {
         Write-Host 'ОШИБКА: не удалось остановить запущенный процесс WDTT. Закройте его вручную и повторите удаление.'
         Stop-Transcript | Out-Null
         exit 1
@@ -426,11 +450,8 @@ if ($AutoStart -or (Get-ItemProperty $runKey -ErrorAction SilentlyContinue).WDTT
 
 # 5. Переход на установленную копию.
 if ($Switch) {
-    $others = @(Get-OtherWdtt | Where-Object { $_.ExecutablePath -ne $guiExe })
-    $running = @(Get-OtherWdtt | Where-Object { $_.ExecutablePath -eq $guiExe })
-    foreach ($p in $others + $running) {
-        Write-Host "Останавливаю $($p.ExecutablePath) (PID $($p.ProcessId))"
-        Stop-Process -Id $p.ProcessId -Force
+    if (-not (Stop-RunningWdttAndWait $cliExe)) {
+        throw 'Не удалось остановить запущенный WDTT. Закройте его вручную и повторите.'
     }
     Start-Sleep -Seconds 3
     $cfg = Join-Path $env:APPDATA 'wdtt'

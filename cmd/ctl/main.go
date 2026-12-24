@@ -45,6 +45,7 @@ const usage = `WDTT — управление туннелем из консол�
   wdtt check            проверить связь: туннель, сервер, интернет
   wdtt logs [N]         последние N строк лога сессии (по умолчанию 40)
   wdtt show             показать окно
+  wdtt quit             отключить туннель и закрыть приложение
   wdtt restart          перезапустить приложение (если зависло) и подключиться
   wdtt update [--check] [--prerelease]
                         проверить или установить обновление с GitHub Releases
@@ -89,6 +90,8 @@ func main() {
 		code = cmdCheck()
 	case "logs", "log":
 		code = cmdLogs(arg)
+	case "quit", "exit":
+		code = cmdQuit()
 	case "restart":
 		code = cmdRestart(arg)
 	case "update", "upd":
@@ -509,7 +512,7 @@ func newestLog() string {
 	entries, _ := os.ReadDir(dir)
 	best, bestT := "", time.Time{}
 	for _, e := range entries {
-		if !strings.HasSuffix(e.Name(), ".log") || e.Name() == "crash.log" {
+		if !strings.HasSuffix(e.Name(), ".log") || e.Name() == "crash.log" || e.Name() == "startup.log" {
 			continue
 		}
 		if fi, err := e.Info(); err == nil && fi.ModTime().After(bestT) {
@@ -519,34 +522,90 @@ func newestLog() string {
 	return best
 }
 
+// waitAppExit ждёт полного выхода приложения: канал управления закрывается в
+// начале завершения, а туннель снимается после — поэтому нужен и выход
+// процесса.
+func waitAppExit() bool {
+	deadline := time.Now().Add(appExitWait)
+	for appAnswers() || len(appGUIPIDs()) > 0 {
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(appExitPoll)
+	}
+	return true
+}
+
+// cmdQuit просит приложение отключить туннель и закрыться и ждёт выхода.
+func cmdQuit() int {
+	resp, err := appControlCall(control.Request{Cmd: control.CmdQuit}, quitCallTimeout)
+	switch {
+	case err == nil:
+		if code := report(resp); code != 0 {
+			return code
+		}
+	case len(appGUIPIDs()) > 0:
+		// Канал закрывается в начале завершения: приложение, возможно, ещё
+		// снимает туннель.
+		fmt.Println("Канал управления не ответил, жду выхода приложения…")
+	case errors.Is(err, control.ErrNotRunning):
+		fmt.Println("Приложение WDTT не запущено.")
+		return 0
+	}
+	if !waitAppExit() {
+		fmt.Printf("Приложение не закрылось за %s. Если оно зависло: wdtt restart\n", appExitWait)
+		return 1
+	}
+	fmt.Println("Приложение WDTT закрыто.")
+	return 0
+}
+
 // cmdRestart закрывает приложение (или снимает зависшее) и запускает заново
 // с подключением.
 func cmdRestart(profile string) int {
-	if _, up := call(control.Request{Cmd: control.CmdQuit}, 10*time.Second); up {
+	// Ответ не важен: и при ошибке канала приложение может ещё снимать туннель,
+	// поэтому до taskkill всегда даём ему закончить.
+	_, _ = appControlCall(control.Request{Cmd: control.CmdQuit}, quitCallTimeout)
+	if appAnswers() || len(appGUIPIDs()) > 0 {
 		fmt.Println("Закрываю приложение…")
-		for i := 0; i < 30 && appAnswers(); i++ {
-			time.Sleep(time.Second)
-		}
+		waitAppExit()
 	}
-	if pids := guiPIDs(); len(pids) > 0 {
+	if pids := appGUIPIDs(); len(pids) > 0 {
 		fmt.Println("Приложение не закрылось — снимаю процесс (Windows спросит разрешение)…")
 		args := []string{"/f"}
 		for _, p := range pids {
 			args = append(args, "/pid", strconv.Itoa(int(p)))
 		}
-		if err := runAs("taskkill.exe", strings.Join(args, " ")); err != nil {
+		if err := restartRunAs("taskkill.exe", strings.Join(args, " ")); err != nil {
 			fmt.Println("Не удалось:", err)
 			return 1
 		}
-		time.Sleep(3 * time.Second)
+		time.Sleep(restartKillPause)
 	}
 	fmt.Println("Запускаю…")
-	if err := launchApp(profile); err != nil {
+	if err := restartLaunch(profile); err != nil {
 		fmt.Println("Не удалось запустить:", err)
 		return 1
 	}
-	return waitConnected(90 * time.Second)
+	return restartWaitConnected(90 * time.Second)
 }
+
+// quitCallTimeout — ответ на quit приходит после снятия туннеля, поэтому ждём
+// дольше, чем приложение (до 20 с, stopTimeout в backend).
+const quitCallTimeout = 25 * time.Second
+
+// Подменяются в тестах, чтобы не трогать живое приложение и его процесс.
+// appExitWait тоже больше stopTimeout: канал закрывается до снятия туннеля.
+var (
+	appControlCall       = control.Call
+	appGUIPIDs           = guiPIDs
+	appExitWait          = 30 * time.Second
+	appExitPoll          = 500 * time.Millisecond
+	restartRunAs         = runAs
+	restartKillPause     = 3 * time.Second
+	restartLaunch        = launchApp
+	restartWaitConnected = waitConnected
+)
 
 // Подменяются в тестах, чтобы не трогать живые адаптеры и мьютекс приложения.
 var (
@@ -796,8 +855,8 @@ func printRestoredDNS(restored []string) {
 }
 
 func appAnswers() bool {
-	_, up := call(control.Request{Cmd: control.CmdStatus}, 2*time.Second)
-	return up
+	_, err := appControlCall(control.Request{Cmd: control.CmdStatus}, 2*time.Second)
+	return err == nil
 }
 
 // guiExe — приложение лежит на уровень выше папки cli.

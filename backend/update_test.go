@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -371,7 +372,7 @@ func TestAppApplyFailedLaunchTriggersReconnectAndPrecheckBlocksBeforeStop(t *tes
 	app := &App{
 		updateCfg:     cfg,
 		tunnelStateFn: func() (bool, string) { return true, "s1" },
-		stopTunnelFn:  func() { stopCalls++ },
+		stopTunnelFn:  func() bool { stopCalls++; return true },
 		reconnectFn:   func(profile string) { reconnectedProfile = profile },
 	}
 	app.updateOpMu.Lock()
@@ -404,6 +405,68 @@ func TestAppApplyFailedLaunchTriggersReconnectAndPrecheckBlocksBeforeStop(t *tes
 	}
 	if st := updater.LoadGuardState(cfg); st.ApplyingVersion != "" {
 		t.Fatalf("expected ApplyingVersion cleared after rollback, got %+v", st)
+	}
+}
+
+// Teardown did not finish in time: nothing is swapped, relaunched or quit.
+func TestAppApplyAbortsWhenTunnelStopTimesOut(t *testing.T) {
+	oldExe, oldLaunch, oldVer := updateExecutableFn, updateLaunchExeFn, appVersion
+	defer func() {
+		updateExecutableFn, updateLaunchExeFn, appVersion = oldExe, oldLaunch, oldVer
+	}()
+	t.Setenv("APPDATA", t.TempDir())
+
+	appVersion = "2.2.0.20"
+	srv := makeUpdateServer(t, "2.2.0.21", []byte("MZ-new-21"))
+	defer srv.Close()
+	cfg := updater.Config{APIBase: srv.URL, StageRoot: t.TempDir()}
+	info, _ := updater.CheckRelease(context.Background(), cfg, "2.2.0.20", false)
+	pending, err := updater.StageRelease(context.Background(), cfg, info, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exePath := filepath.Join(t.TempDir(), "wdtt.exe")
+	_ = os.WriteFile(exePath, []byte("MZ-old-20"), 0755)
+	updateExecutableFn = func() (string, error) { return exePath, nil }
+	launches, quits, reconnected := 0, 0, ""
+	updateLaunchExeFn = func(string, []string) error { launches++; return nil }
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	app := &App{
+		updateCfg:     cfg,
+		controlLn:     ln,
+		tunnelStateFn: func() (bool, string) { return true, "s1" },
+		stopTunnelFn:  func() bool { return false },
+		reconnectFn:   func(profile string) { reconnected = profile },
+		quitAppFn:     func() { quits++ },
+	}
+	app.updateOpMu.Lock()
+	err = app.applyStagedAndRestartLocked(pending, true)
+	app.updateOpMu.Unlock()
+	if err == nil {
+		t.Fatal("expected error when the tunnel does not stop in time")
+	}
+	if got, _ := os.ReadFile(exePath); string(got) != "MZ-old-20" {
+		t.Errorf("binary swapped mid-teardown: %q", got)
+	}
+	if _, err := os.Stat(control.PendingConnectPath()); err == nil {
+		t.Error("pending_connect left behind")
+	}
+	if launches != 0 || quits != 0 || app.updateApplied.Load() || app.allowExit.Load() {
+		t.Errorf("launches=%d quits=%d applied=%v allowExit=%v", launches, quits, app.updateApplied.Load(), app.allowExit.Load())
+	}
+	if app.controlLn != ln {
+		t.Error("control channel was stopped")
+	}
+	if st := app.GetUpdateStatus(); st.State != "error" || st.Version != "2.2.0.21" || !st.Staged || st.Error != err.Error() {
+		t.Errorf("status = %+v", st)
+	}
+	if reconnected != "s1" {
+		t.Errorf("VPN recovery to %q, want s1", reconnected)
 	}
 }
 

@@ -76,7 +76,8 @@ func (a *App) updaterConfig() updater.Config {
 func WaitForParentExitIfRequested(args []string) {
 	pid, _ := updater.StripWaitPIDArgs(args)
 	if pid != 0 {
-		updater.WaitForPID(pid, 15*time.Second)
+		// Дольше, чем stopTimeout: прежний процесс может ещё снимать туннель.
+		updater.WaitForPID(pid, 30*time.Second)
 	}
 }
 
@@ -453,10 +454,21 @@ func (a *App) applyStagedAndRestartLocked(pending *updater.PendingUpdate, allowB
 
 	// Clean teardown before swapping binaries so DNS and routes are restored properly.
 	core.StopCaptiveWatcher()
+	stopped := true
 	if a.stopTunnelFn != nil {
-		a.stopTunnelFn()
+		stopped = a.stopTunnelFn()
 	} else if a.orch != nil {
-		a.orch.Stop()
+		stopped = a.orch.Stop()
+	}
+	if !stopped {
+		// Restarting now would cut the teardown short: keep the current version
+		// running and bring the VPN back once the old session is gone.
+		if wasConnected {
+			a.reconnectAfterUpdateFailure(currentProfile)
+		}
+		msg := "Не удалось остановить туннель вовремя — обновление отложено"
+		a.setUpdateStatus(UpdateStatus{State: "error", Version: pending.Version, Staged: true, Error: msg})
+		return errors.New(msg)
 	}
 	a.stopControl()
 
@@ -501,12 +513,7 @@ func (a *App) applyStagedAndRestartLocked(pending *updater.PendingUpdate, allowB
 	}
 
 	a.updateApplied.Store(true)
-	a.allowExit.Store(true)
-	if a.quitAppFn != nil {
-		a.quitAppFn()
-	} else if a.ctx != nil {
-		runtime.Quit(a.ctx)
-	}
+	a.quitApp()
 	return nil
 }
 

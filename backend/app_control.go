@@ -19,13 +19,28 @@ func (a *App) startControl() {
 	a.connectIfRequested()
 }
 
+// Подменяются в тестах.
+var (
+	controlListenFn         = control.Listen
+	controlListenRetryDelay = 200 * time.Millisecond
+)
+
+const controlListenAttempts = 5
+
+// startControlListener открывает канал управления. При быстром перезапуске
+// прежний процесс ещё может закрывать свой канал — пробуем несколько раз,
+// иначе приложение осталось бы недоступным из консоли до следующего запуска.
 func (a *App) startControlListener() {
 	a.controlMu.Lock()
 	if a.controlLn != nil {
 		a.controlMu.Unlock()
 		return
 	}
-	l, err := control.Listen()
+	l, err := controlListenFn()
+	for i := 1; err != nil && i < controlListenAttempts; i++ {
+		time.Sleep(controlListenRetryDelay)
+		l, err = controlListenFn()
+	}
 	if err != nil {
 		a.controlMu.Unlock()
 		log.Printf("[CTL] Канал управления не открыт: %v", err)
@@ -237,7 +252,9 @@ func (a *App) handleControl(req control.Request) control.Response {
 		return ok("выбран сервер " + displayName(profiles, name))
 
 	case control.CmdStop:
-		a.orch.Stop()
+		if !a.orch.Stop() {
+			return fail("таймаут остановки туннеля — завершение ещё продолжается")
+		}
 		return ok("туннель отключён")
 
 	case control.CmdShow:
@@ -264,17 +281,28 @@ func (a *App) handleControl(req control.Request) control.Response {
 		return a.handleControlUpdate(req)
 
 	case control.CmdQuit:
+		// Останавливаем до ответа: выход посреди снятия оставил бы маршруты и
+		// DNS неубранными, а отправитель должен узнать об отказе.
+		if a.orch != nil && !a.orch.Stop() {
+			return fail("таймаут остановки туннеля — выход отменён, завершение ещё продолжается")
+		}
 		go func() {
 			time.Sleep(200 * time.Millisecond) // ответ успевает уйти
-			if a.orch != nil {
-				a.orch.Stop()
-			}
-			a.allowExit.Store(true)
-			runtime.Quit(a.ctx)
+			a.quitApp()
 		}()
 		return ok("приложение закрывается")
 	}
 	return fail("неизвестная команда «" + req.Cmd + "»")
+}
+
+// quitApp закрывает приложение без вопроса о закрытии окна.
+func (a *App) quitApp() {
+	a.allowExit.Store(true)
+	if a.quitAppFn != nil {
+		a.quitAppFn()
+	} else if a.ctx != nil {
+		runtime.Quit(a.ctx)
+	}
 }
 
 // restoreStaleDNS — подменяется в тестах, чтобы не трогать живые адаптеры.

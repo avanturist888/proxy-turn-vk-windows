@@ -168,6 +168,8 @@ func withCurrentVkAuthMode(p ConnectParams) ConnectParams {
 	return p
 }
 
+var errStopTimeout = errors.New("предыдущая сессия не успела остановиться — повторите позже")
+
 // SwitchTo останавливает текущую сессию (если есть) и подключается к
 // профилю name с параметрами прошлого подключения. name == "" — к
 // последнему профилю.
@@ -185,18 +187,9 @@ func (o *Orchestrator) SwitchTo(name string) error {
 			return fmt.Errorf("нет профиля %q", name)
 		}
 	}
-	o.mu.Lock()
-	old := o.sess
-	o.mu.Unlock()
 	log.Printf("[CTL] Переключение на профиль %s", name)
-	o.Stop()
-	// Stop ждёт teardown не дольше 8 с; дождёмся его конца, чтобы новая
-	// сессия не встретилась со снятием WG от старой.
-	if old != nil && old.done != nil {
-		select {
-		case <-old.done:
-		case <-time.After(20 * time.Second):
-		}
+	if !o.Stop() {
+		return errStopTimeout
 	}
 	if err := o.Start(p); err != nil {
 		return err

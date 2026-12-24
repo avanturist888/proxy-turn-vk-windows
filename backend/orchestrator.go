@@ -669,6 +669,12 @@ const (
 	watchdogInterval       = 2 * time.Second
 )
 
+// stopTimeout — сколько Stop ждёт завершения сессии и снятия туннеля.
+var stopTimeout = 20 * time.Second
+
+// teardownWGFn подменяется в тестах, чтобы не трогать живой туннель.
+var teardownWGFn = core.TeardownWindowsWireGuard
+
 func NewOrchestrator(ctx context.Context, onTray func(bool, int64, int64, int32)) *Orchestrator {
 	return &Orchestrator{appCtx: ctx, onTray: onTray}
 }
@@ -974,18 +980,9 @@ func (o *Orchestrator) forwardEvents(sess *coreSession) {
 			runtime.EventsEmit(o.appCtx, "event", ev.Name, ev.Data)
 		}
 	}
-	// Канал закрыт — core завершился.
-	// stopSession по таймауту обнуляет o.sess раньше, чем мы сюда дойдём, и
-	// к этому моменту может работать уже следующая сессия (переподключение,
-	// переключение сервера). Тогда снимать WG нельзя — это её интерфейс, а
-	// закрывать можно только свой лог: раньше здесь закрывался log.Writer(),
-	// то есть лог новой сессии, и она писала в никуда (пустые файлы логов).
-	o.mu.Lock()
-	newer := o.sess != nil && o.sess != sess
-	o.mu.Unlock()
-	if !newer {
-		core.TeardownWindowsWireGuard()
-	}
+	// Канал закрыт — core завершился. До конца снятия o.sess занят этой
+	// сессией, поэтому новая не стартует и её интерфейс здесь не задеть.
+	teardownWGFn()
 	o.releaseLog(sess.lw)
 	ts := time.Now().Format("15:04:05")
 	runtime.EventsEmit(o.appCtx, "log", "INFO", fmt.Sprintf("[%s] Сессия завершена", ts))
@@ -1173,8 +1170,12 @@ func (o *Orchestrator) handlePipelineEvent(ev core.Event) bool {
 // Stop останавливает текущую сессию (если есть) и ЖДЁТ полного teardown.
 // Без ожидания следующий Start() через миллисекунды получает "already running"
 // потому что o.sess обнуляется только в forwardEvents после WG-teardown,
-// а это занимает 5-15 секунд.
-func (o *Orchestrator) Stop() {
+// а выход из процесса оборвал бы снятие маршрутов и DNS на полпути.
+//
+// Возвращает true, если туннель снят полностью, и false, если за stopTimeout
+// снятие не закончилось (оно продолжается в фоне). Пока сессия не завершилась,
+// она остаётся текущей: повторный Stop ждёт её же, а Start отказывает.
+func (o *Orchestrator) Stop() bool {
 	// Явное «Отключить» завершает и captive-вотчер; автоматический reconnect
 	// идёт через stopSession(…, false) и сохраняет его состояние и правила.
 	core.StopCaptiveWatcher()
@@ -1187,36 +1188,57 @@ func (o *Orchestrator) Stop() {
 	sess := o.sess
 	o.mu.Unlock()
 	if sess == nil || sess.c == nil {
-		return
+		// Сессии нет, но туннель может ещё сниматься другим вызовом Stop.
+		// sess без ядра — подключение только запускается, оно не остановлено.
+		return finishTeardown(time.After(stopTimeout)) && sess == nil
 	}
-	o.stopSession(sess, true)
+	return o.stopSession(sess, true)
+}
+
+// finishTeardown снимает WireGuard (или дожидается уже идущего снятия).
+// Возвращает false, если timeout сработал раньше.
+func finishTeardown(timeout <-chan time.Time) bool {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		teardownWGFn()
+	}()
+	select {
+	case <-done:
+		return true
+	case <-timeout:
+		log.Printf("[ORCH] Stop timeout: teardown is still running in background")
+		return false
+	}
 }
 
 // stopSession останавливает конкретную сессию. userInitiated=true помечает
 // её как остановленную пользователем (автопереподключения не будет).
-func (o *Orchestrator) stopSession(sess *coreSession, userInitiated bool) {
+// Возвращает true, если сессия и снятие туннеля завершились в срок.
+func (o *Orchestrator) stopSession(sess *coreSession, userInitiated bool) bool {
 	if sess == nil || sess.c == nil {
-		return
+		return true
 	}
 	if userInitiated {
 		sess.userStop.Store(true)
 	}
 	sess.c.Stop()
+	timeout := time.After(stopTimeout)
 	if sess.done != nil {
 		select {
 		case <-sess.done:
-		case <-time.After(8 * time.Second):
-			log.Printf("[ORCH] Stop timeout: teardown is still running in background")
+		case <-timeout:
+			// Ядро уже отменено: туннель снимет и o.sess освободит forwardEvents.
+			log.Printf("[ORCH] Stop timeout: session is still finishing in background")
+			return false
 		}
 	}
-	// Force-clear session even if teardown hasn't completed,
-	// so the next Start() doesn't get "already running".
 	o.mu.Lock()
 	if o.sess == sess {
 		o.sess = nil
 	}
 	o.mu.Unlock()
-	core.TeardownWindowsWireGuard()
+	return finishTeardown(timeout)
 }
 
 // SendCaptchaResult передаёт токен капчи в ядро.

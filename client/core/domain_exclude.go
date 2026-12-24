@@ -202,8 +202,9 @@ type domainExcluder struct {
 	dnsServers []string // DNS-серверы для резолва (обычно upstream DNS-прокси)
 	sourceIP   string   // source IP для DNS-запросов (IP туннеля — чтобы шло через WG)
 
-	stopCh chan struct{}
-	doneCh chan struct{}
+	stopped bool // под mu: после Stop новые маршруты не добавляются
+	stopCh  chan struct{}
+	doneCh  chan struct{}
 }
 
 func newDomainExcluder(patterns []string, gateway, iface string, dnsServers []string, sourceIP string) *domainExcluder {
@@ -238,17 +239,17 @@ func newDomainExcluder(patterns []string, gateway, iface string, dnsServers []st
 func (de *domainExcluder) SetGateway(gateway, iface string) {
 	de.mu.Lock()
 	defer de.mu.Unlock()
-	if de.gateway == gateway && de.iface == iface {
+	if de.stopped || (de.gateway == gateway && de.iface == iface) {
 		return
 	}
 	de.gateway, de.iface = gateway, iface
 	if gateway == "" {
 		return
 	}
+	routeDeleteBatchFn(de.routeCIDRsLocked())
 	moved := 0
 	for ipStr := range de.routeToPattern {
-		runRouteDelete(ipStr + "/32")
-		if runRouteAdd(ipStr+"/32", gateway) {
+		if routeAddFn(ipStr+"/32", gateway) {
 			moved++
 		} else {
 			delete(de.routeToPattern, ipStr)
@@ -257,6 +258,15 @@ func (de *domainExcluder) SetGateway(gateway, iface string) {
 	if moved > 0 {
 		log.Printf("[DOMEXCL] Маршруты переставлены на шлюз %s (%s): %d", gateway, iface, moved)
 	}
+}
+
+// routeCIDRsLocked — /32 всех добавленных маршрутов. Вызывать под de.mu.
+func (de *domainExcluder) routeCIDRsLocked() []string {
+	cidrs := make([]string, 0, len(de.routeToPattern))
+	for ip := range de.routeToPattern {
+		cidrs = append(cidrs, ip+"/32")
+	}
+	return cidrs
 }
 
 // Start запускает периодический refresh (каждые 5 минут) для точных доменов.
@@ -285,26 +295,29 @@ func (de *domainExcluder) Start() {
 }
 
 // Stop останавливает refresh loop и удаляет все добавленные маршруты.
+// Флаг stopped ставится до удаления: запоздавшие HandleExcludedDNS,
+// SetGateway и refresh уже не добавят маршрут, который некому убрать.
 func (de *domainExcluder) Stop() {
 	if len(de.patterns) == 0 {
 		return
 	}
-	close(de.stopCh)
-	<-de.doneCh
-
 	de.mu.Lock()
-	defer de.mu.Unlock()
-
-	removed := 0
-	for ip := range de.routeToPattern {
-		runRouteDelete(ip + "/32")
-		removed++
+	if de.stopped {
+		de.mu.Unlock()
+		return
 	}
+	de.stopped = true
+	cidrs := de.routeCIDRsLocked()
 	de.routeToPattern = make(map[string]string)
 	de.resolved = make(map[string][]net.IP)
 	de.wildcardIPs = make(map[string]map[string]bool)
+	de.mu.Unlock()
 
-	log.Printf("[DOMEXCL] Остановлен, удалено %d /32 маршрутов", removed)
+	close(de.stopCh)
+	routeDeleteBatchFn(cidrs)
+	<-de.doneCh
+
+	log.Printf("[DOMEXCL] Остановлен, удалено %d /32 маршрутов", len(cidrs))
 }
 
 // excludedDomainMatcher — проверка «hostname в исключениях» по паттернам
@@ -362,7 +375,10 @@ func (de *domainExcluder) MatchingPattern(hostname string) string {
 // приложения (Steam, браузеры) делают десятки DNS-запросов к одному домену
 // в минуту — без кэша были бы десятки логов и route add/delete в секунду.
 func (de *domainExcluder) HandleExcludedDNS(domain string) []net.IP {
-	if de.gateway == "" {
+	de.mu.Lock()
+	inactive := de.stopped || de.gateway == ""
+	de.mu.Unlock()
+	if inactive {
 		return nil
 	}
 	if len(de.dnsServers) == 0 {
@@ -400,7 +416,10 @@ func (de *domainExcluder) resolveAndRoute(domain, pattern string) ([]net.IP, err
 	var lastErr error
 
 	for _, dns := range de.dnsServers {
-		ips, err := resolveDomainA(domain, dns, de.sourceIP)
+		if de.isStopped() {
+			return nil, errDomainExcluderStopped
+		}
+		ips, err := resolveDomainAFn(domain, dns, de.sourceIP)
 		if err != nil {
 			lastErr = err
 			continue
@@ -420,6 +439,9 @@ func (de *domainExcluder) resolveAndRoute(domain, pattern string) ([]net.IP, err
 
 	de.mu.Lock()
 	defer de.mu.Unlock()
+	if de.stopped {
+		return nil, errDomainExcluderStopped
+	}
 
 	// Кэшируем результат резолва для этого домена (точные и wildcard-поддомены).
 	de.resolved[domain] = allIPs
@@ -440,13 +462,24 @@ func (de *domainExcluder) resolveAndRoute(domain, pattern string) ([]net.IP, err
 		if _, exists := de.routeToPattern[ipStr]; exists {
 			continue // маршрут уже добавлен — тишина (не логируем)
 		}
-		if runRouteAdd(ipStr+"/32", de.gateway) {
+		if routeAddFn(ipStr+"/32", de.gateway) {
 			de.routeToPattern[ipStr] = pattern
 			log.Printf("[DOMEXCL] %s → %s/32 через %s (паттерн: %s)", domain, ipStr, de.gateway, pattern)
 		}
 	}
 
 	return allIPs, nil
+}
+
+// resolveDomainAFn подменяется в тестах, чтобы не ходить в сеть.
+var resolveDomainAFn = resolveDomainA
+
+var errDomainExcluderStopped = errors.New("исключения доменов остановлены")
+
+func (de *domainExcluder) isStopped() bool {
+	de.mu.Lock()
+	defer de.mu.Unlock()
+	return de.stopped
 }
 
 func (de *domainExcluder) refreshExact() {
@@ -466,6 +499,9 @@ func (de *domainExcluder) refreshExact() {
 		de.mu.Unlock()
 
 		newIPs, err := de.resolveAndRoute(p, p)
+		if errors.Is(err, errDomainExcluderStopped) {
+			return
+		}
 		if err != nil {
 			log.Printf("[DOMEXCL] Refresh %s: %v", p, err)
 			continue
@@ -485,7 +521,7 @@ func (de *domainExcluder) refreshExact() {
 				continue // IP всё ещё актуален
 			}
 			if de.routeToPattern[ipStr] == p {
-				runRouteDelete(ipStr + "/32")
+				routeDeleteBatchFn([]string{ipStr + "/32"})
 				delete(de.routeToPattern, ipStr)
 				log.Printf("[DOMEXCL] Refresh %s: удалён устаревший маршрут %s/32", p, ipStr)
 			}
