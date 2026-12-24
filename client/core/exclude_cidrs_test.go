@@ -43,8 +43,12 @@ func TestExcludeCIDRsValidAndNoPublicDNS(t *testing.T) {
 	}
 
 	// VK Teams API (u.myteam.vmailru.net) and OK Calls (calls.okcdn.ru) must be excluded
-	// so credential refreshes go direct even while WireGuard is active.
-	for _, wantDirect := range []string{"178.237.20.123", "155.212.204.12"} {
+	// so credential refreshes go direct even while WireGuard is active. TURN relays
+	// must be covered too: it is the fallback when a per-IP /32 route is missing.
+	for _, wantDirect := range []string{
+		"178.237.20.123", "155.212.204.12",
+		"193.203.43.4", "193.203.43.22", "91.231.135.95",
+	} {
 		ip := net.ParseIP(wantDirect)
 		matched := false
 		for _, ipNet := range nets {

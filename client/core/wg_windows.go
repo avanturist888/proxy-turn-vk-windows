@@ -233,15 +233,14 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 		log.Printf("[WG] Предупреждение: не удалось задать метрику интерфейса: %v", err)
 	}
 
-	if err := addWindowsDefaultRoute(actualName); err != nil {
-		log.Printf("[WG] Предупреждение: не удалось добавить маршрут по умолчанию: %v", err)
-	}
-
+	// Все исключения ставятся до WG default route, чтобы трафик к TURN и VK не
+	// попал в туннель и на время подъёма.
+	//
 	// TURN-исключения: добавляем /32 маршруты на TURN-сервера через оригинальный шлюз.
 	// Это критично — без них WG-default route 0.0.0.0/0 перехватит трафик к TURN,
 	// и туннель упадёт в первую же секунду. Состояние живёт в wgRuntime, чтобы
 	// route guard мог переставить маршруты при смене сети, а AddTurnExcludeIP —
-	// добавить новые TURN IP на лету.
+	// добавить новые TURN IP на лету, в том числе пока идёт подъём.
 	rt := &wgRuntime{
 		ifaceName:   actualName,
 		gateway:     origGateway,
@@ -250,6 +249,7 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 		turnIface:   origIface,
 		dnsOverride: len(customDNS) > 0,
 	}
+	activateWGRuntime(rt)
 	if origGateway != "" && origIface != "" {
 		rt.applyTurnRoutes()
 	} else {
@@ -261,21 +261,50 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 	// что ломает авторизацию в VK и замедляет резолв.
 	applyExcludeRoutes(origGateway, origIface)
 
+	if err := addWindowsDefaultRoute(actualName); err != nil {
+		log.Printf("[WG] Предупреждение: не удалось добавить маршрут по умолчанию: %v", err)
+	}
+
 	bind := conn.NewDefaultBind()
 	logger := device.NewLogger(device.LogLevelSilent, "WG")
 	wgDev := device.NewDevice(tunDev, bind, logger)
 
+	// Общий конец teardown и отката; guard к этому моменту остановлен.
+	removeTunnel := func() {
+		wgDev.Close()
+		cleanupWintunAdapters(actualName)
+		// Сначала убираем exclude-маршруты, чтобы вернуть трафик в норму,
+		// даже если удаление TUN/default route по какой-то причине отвалится.
+		removeExcludeRoutes()
+		rt.closeTurnRoutes()
+		_ = runNetsh("interface", "ipv4", "delete", "route", "0.0.0.0/0", actualName, "0.0.0.0", "store=active")
+		addrIP := cfg.address
+		if ip, _, err := net.ParseCIDR(cfg.address); err == nil {
+			addrIP = ip.String()
+		}
+		_ = runNetsh("interface", "ipv4", "delete", "address", fmt.Sprintf("name=%s", actualName), fmt.Sprintf("address=%s", addrIP), "store=active")
+	}
+
+	// Teardown регистрируется только в конце подъёма, поэтому при выходе с
+	// ошибкой убираем маршруты и адаптер сами. Между activateWGRuntime и этим
+	// местом выходов с ошибкой быть не должно.
+	setupOK := false
+	defer func() {
+		if !setupOK {
+			stopRouteGuard()
+			removeTunnel()
+		}
+	}()
+
 	// Конвертируем приватный ключ из base64 в hex для IPC
 	hexPrivateKey, err := base64ToHex(cfg.privateKey)
 	if err != nil {
-		wgDev.Close()
 		return fmt.Errorf("конвертирование приватного ключа: %w", err)
 	}
 
 	// Конвертируем публичный ключ пира из base64 в hex для IPC
 	hexPeerPublicKey, err := base64ToHex(cfg.peerPublicKey)
 	if err != nil {
-		wgDev.Close()
 		return fmt.Errorf("конвертирование публичного ключа пира: %w", err)
 	}
 
@@ -290,12 +319,10 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 	}, "\n")
 
 	if err := wgDev.IpcSet(uapiConf); err != nil {
-		wgDev.Close()
 		return fmt.Errorf("IpcSet: %w", err)
 	}
 
 	if err := wgDev.Up(); err != nil {
-		wgDev.Close()
 		return fmt.Errorf("Up: %w", err)
 	}
 
@@ -418,18 +445,12 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 			dnsProxyMu.Unlock()
 		}
 
-		wgDev.Close()
-		cleanupWintunAdapters(actualName)
-		// Сначала убираем exclude-маршруты, чтобы вернуть трафик в норму,
-		// даже если удаление TUN/default route по какой-то причине отвалится.
-		removeExcludeRoutes()
-		rt.closeTurnRoutes()
-		_ = runNetsh("interface", "ipv4", "delete", "route", "0.0.0.0/0", actualName, "0.0.0.0", "store=active")
-		_ = runNetsh("interface", "ipv4", "delete", "address", fmt.Sprintf("name=%s", actualName), fmt.Sprintf("address=%s", cfg.address), "store=active")
+		removeTunnel()
 		log.Printf("[WG] Teardown завершён")
 	}
 	wgTeardownMu.Unlock()
 
+	setupOK = true
 	return nil
 }
 

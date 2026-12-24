@@ -433,6 +433,10 @@ func workerGroupWithHooks(
 			},
 			fetchCreds,
 			func(updated *Credentials) {
+				// Новые креды могут прийти с другими TURN-серверами — выводим
+				// их из-под WG-маршрута до публикации, иначе соседний воркер
+				// откроет сокет раньше установки /32 и зациклится в туннеле.
+				registerTurnExcludes(updated.TurnURLs)
 				credsMu.Lock()
 				creds = updated
 				credsMu.Unlock()
@@ -448,9 +452,6 @@ func workerGroupWithHooks(
 			return false
 		}
 
-		// Новые креды могут прийти с другими TURN-серверами — их тоже нужно
-		// вывести из-под WG-маршрута, иначе трафик воркера зациклится в туннеле.
-		registerTurnExcludes(newCreds.TurnURLs)
 		log.Printf("[TURN] Креды обновлены после %s, хеш #%d/%d (ссылка %s), TURN urls=%d",
 			reason, activeHashIndex+1, len(tp.Hashes), hashLogTag(tp.Hashes[activeHashIndex]), len(newCreds.TurnURLs))
 		return true
