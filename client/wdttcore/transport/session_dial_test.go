@@ -349,6 +349,102 @@ func TestNonDTLSReaderExitsImmediatelyOnSessCtxCancel(t *testing.T) {
 	}
 }
 
+// TCP-подключение зависает (SYN отброшен): откат на UDP обязан случиться по
+// turnTCPDialTimeout, а не через десятки секунд.
+func TestDialTURNConnTCPHangFallsBackToUDP(t *testing.T) {
+	if turnTCPDialTimeout != 3*time.Second {
+		t.Fatalf("default turnTCPDialTimeout = %v, want 3s", turnTCPDialTimeout)
+	}
+	prevTimeout := turnTCPDialTimeout
+	prevDialTCP := dialTURNTCP
+	turnTCPDialTimeout = 50 * time.Millisecond
+	t.Cleanup(func() {
+		turnTCPDialTimeout = prevTimeout
+		dialTURNTCP = prevDialTCP
+	})
+
+	udpSrv, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	defer udpSrv.Close()
+	turnAddr := udpSrv.LocalAddr().String()
+
+	var (
+		tcpAttempts atomic.Int32
+		tcpErr      atomic.Value
+		sawDeadline atomic.Bool
+	)
+	dialTURNTCP = func(ctx context.Context, addr string) (net.Conn, error) {
+		tcpAttempts.Add(1)
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= 2*turnTCPDialTimeout {
+			sawDeadline.Store(true)
+		}
+		<-ctx.Done()
+		err := ctx.Err()
+		tcpErr.Store(err)
+		return nil, err
+	}
+
+	var fallbackLogged atomic.Bool
+	withHooks(t, func(h *PlatformHooks) {
+		h.Logger = func(format string, args ...any) {
+			if format == "[TURN] TCP недоступен (%v), откат на UDP" && len(args) == 1 {
+				if errArg, ok := args[0].(error); ok && errors.Is(errArg, context.DeadlineExceeded) {
+					fallbackLogged.Store(true)
+				}
+			}
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pconn, closer, resolvedAddr, err := dialTURNConn(ctx, turnAddr, true)
+	if err != nil {
+		t.Fatalf("dialTURNConn did not fall back in time: %v", err)
+	}
+	defer closer.Close()
+
+	if got := tcpAttempts.Load(); got != 1 {
+		t.Fatalf("TCP attempts = %d, want 1", got)
+	}
+	if !sawDeadline.Load() {
+		t.Fatal("TCP dial ctx had no bounded deadline from turnTCPDialTimeout")
+	}
+	if gotErr, _ := tcpErr.Load().(error); !errors.Is(gotErr, context.DeadlineExceeded) {
+		t.Fatalf("TCP dial error = %v, want context.DeadlineExceeded", gotErr)
+	}
+	if !fallbackLogged.Load() {
+		t.Fatal("expected UDP fallback log entry after TCP timeout")
+	}
+	if resolvedAddr != turnAddr {
+		t.Fatalf("resolvedAddr = %q, want %q", resolvedAddr, turnAddr)
+	}
+	if _, isUDP := pconn.(*connectedUDPConn); !isUDP {
+		t.Fatalf("expected UDP fallback (*connectedUDPConn), got %T", pconn)
+	}
+
+	// Сокет рабочий: пакет доходит до сервера, ответ возвращается.
+	deadline := time.Now().Add(2 * time.Second)
+	_ = udpSrv.SetDeadline(deadline)
+	_ = pconn.SetDeadline(deadline)
+	if _, err := pconn.WriteTo([]byte("ping"), nil); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	buf := make([]byte, 64)
+	n, from, err := udpSrv.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "ping" {
+		t.Fatalf("server read: %q, %v", buf[:n], err)
+	}
+	if _, err := udpSrv.WriteTo([]byte("pong"), from); err != nil {
+		t.Fatalf("server write: %v", err)
+	}
+	if n, _, err = pconn.ReadFrom(buf); err != nil || string(buf[:n]) != "pong" {
+		t.Fatalf("client read: %q, %v", buf[:n], err)
+	}
+}
+
 func TestDialTURNConnTCPDoesNotFallbackWhenContextCancelled(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

@@ -57,6 +57,11 @@ const (
 	transientSendWindow = 3 * time.Second
 )
 
+// turnTCPDialTimeout — сколько ждать TCP до TURN перед откатом на UDP. Порт,
+// который принимает только UDP, часто молча отбрасывает SYN: долгое ожидание
+// съедает бюджет подключения. Переменная — чтобы тесты могли её сократить.
+var turnTCPDialTimeout = 3 * time.Second
+
 // handshakeSem ограничивает одновременные DTLS-рукопожатия.
 var handshakeSem = make(chan struct{}, 16)
 
@@ -155,6 +160,12 @@ func dialTURNUDP(ctx context.Context, turnAddr string) (net.PacketConn, io.Close
 	return &connectedUDPConn{c}, c, resolved, nil
 }
 
+// dialTURNTCP открывает TCP-сокет до TURN; подменяется в тестах, чтобы не
+// выходить в сеть.
+var dialTURNTCP = func(ctx context.Context, addr string) (net.Conn, error) {
+	return transportDialer(turnTCPDialTimeout).DialContext(ctx, "tcp", addr)
+}
+
 // dialTURNConn открывает сокет до TURN-сервера: UDP или, при tcp, TCP с
 // откатом на UDP. Возвращает уже разрешённый адрес, чтобы pion не резолвил имя
 // повторно и без контекста.
@@ -166,7 +177,9 @@ func dialTURNConn(ctx context.Context, turnAddr string, tcp bool) (net.PacketCon
 	if err != nil {
 		return nil, nil, "", err
 	}
-	c, err := transportDialer(10*time.Second).DialContext(ctx, "tcp", resolved)
+	tcpCtx, cancel := context.WithTimeout(ctx, turnTCPDialTimeout)
+	c, err := dialTURNTCP(tcpCtx, resolved)
+	cancel()
 	if err != nil {
 		if ctx.Err() == nil {
 			logf("[TURN] TCP недоступен (%v), откат на UDP", safeErr(err))
