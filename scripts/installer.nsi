@@ -2,11 +2,15 @@
 ;
 ; Собирается в CI (release.yml):
 ;   makensis /DVERSION=2.1.6.1 /DSRCDIR=<папка сборки> /DOUTFILE=<setup.exe> scripts\installer.nsi
-; В SRCDIR лежат wdtt.exe, cli\wdtt.exe и install.ps1.
+; В SRCDIR лежат wdtt.exe, wdtt-svc.exe, cli\wdtt.exe, install.ps1 и install-svc.ps1.
 ;
 ; Регистрацию (задача планировщика «WDTT» с наивысшими правами — запуск без
 ; UAC, команда `wdtt` в PATH, ярлыки, автозапуск) делает install.ps1 -InPlace:
 ; та же логика, что при установке скриптом, в одном месте.
+;
+; Служба WDTTService (install-svc.ps1) ставится отдельно, по желанию. Если она
+; уже есть, её файлы заняты, а туннель держит она: тогда обновляет её сам
+; install-svc.ps1 — с копией прежних файлов и возвратом при ошибке.
 
 Unicode true
 ManifestDPIAware true
@@ -58,16 +62,28 @@ VIAddVersionKey /LANG=0 "LegalCopyright" "GPL-3.0"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "Russian"
 
+; Установщик 32-битный, и простой powershell.exe тоже был бы 32-битным: у него
+; другие Program Files и System32. 64-битный виден ему через Sysnative.
+Var PowerShell
+!macro FindPowerShell
+  StrCpy $PowerShell "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  ${IfNot} ${FileExists} "$PowerShell"
+    StrCpy $PowerShell "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+  ${EndIf}
+!macroend
+
 Function .onInit
   ${IfNot} ${RunningX64}
     MessageBox MB_ICONSTOP "WDTT работает только на 64-битной Windows." /SD IDOK
     Abort
   ${EndIf}
   SetRegView 64
+  !insertmacro FindPowerShell
 FunctionEnd
 
 Function un.onInit
   SetRegView 64
+  !insertmacro FindPowerShell
 FunctionEnd
 
 ; Закрыть запущенный WDTT: занятый exe не перезаписать.
@@ -78,29 +94,69 @@ FunctionEnd
   Sleep 1500
 !macroend
 
+; $0 = "0", если служба WDTT установлена.
+!macro FindService
+  nsExec::Exec 'sc.exe query WDTTService'
+  Pop $0
+!macroend
+
 Function LaunchApp
   ; Через задачу планировщика — с правами, без запроса UAC.
   nsExec::Exec 'schtasks /run /tn WDTT'
   Pop $0
 FunctionEnd
 
-Section "WDTT" SecMain
-  SectionIn RO
+Function UpdateService
+  ; Папка внутри Program Files: чужая программа не подменит файлы до установки.
+  RMDir /r "$INSTDIR\.setup"
+  SetOutPath "$INSTDIR\.setup\cli"
+  File "${SRCDIR}\cli\wdtt.exe"
+  SetOutPath "$INSTDIR\.setup"
+  File "${SRCDIR}\wdtt.exe"
+  File "${SRCDIR}\wdtt-svc.exe"
+  File "${SRCDIR}\install-svc.ps1"
+  SetOutPath "$INSTDIR"
+  DetailPrint "Обновляю службу WDTT…"
+  nsExec::ExecToLog /TIMEOUT=240000 '"$PowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\.setup\install-svc.ps1" -Source "$INSTDIR\.setup" -InstallDir "$INSTDIR"'
+  Pop $0
+  RMDir /r "$INSTDIR\.setup"
+  ${If} $0 != "0"
+    MessageBox MB_ICONSTOP "Службу WDTT обновить не удалось (код $0), возвращена прежняя версия." /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
+  File "${SRCDIR}\install.ps1"
+FunctionEnd
+
+Function InstallApp
   !insertmacro StopApp
 
   SetOutPath "$INSTDIR"
   File "${SRCDIR}\wdtt.exe"
+  File "${SRCDIR}\wdtt-svc.exe"
   File "${SRCDIR}\install.ps1"
+  File "${SRCDIR}\install-svc.ps1"
   SetOutPath "$INSTDIR\cli"
   File "${SRCDIR}\cli\wdtt.exe"
   SetOutPath "$INSTDIR"
 
   DetailPrint "Регистрирую запуск без UAC, команду wdtt и автозапуск…"
-  nsExec::ExecToLog /TIMEOUT=180000 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\install.ps1" -InPlace -InstallDir "$INSTDIR" -AutoStart'
+  nsExec::ExecToLog /TIMEOUT=180000 '"$PowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\install.ps1" -InPlace -InstallDir "$INSTDIR" -AutoStart'
   Pop $0
   ${If} $0 != "0"
     MessageBox MB_ICONEXCLAMATION "Регистрация завершилась с кодом $0. Подробности — в %TEMP%\wdtt-install.log." /SD IDOK
     SetErrorLevel 2
+  ${EndIf}
+
+FunctionEnd
+
+Section "WDTT" SecMain
+  SectionIn RO
+  !insertmacro FindService
+  ${If} $0 == "0"
+    Call UpdateService
+  ${Else}
+    Call InstallApp
   ${EndIf}
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -117,9 +173,20 @@ Section "WDTT" SecMain
 SectionEnd
 
 Section "Uninstall"
+  !insertmacro FindService
+  ${If} $0 == "0"
+    DetailPrint "Удаляю службу WDTT…"
+    nsExec::ExecToLog /TIMEOUT=120000 '"$PowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\install-svc.ps1" -Uninstall -InstallDir "$INSTDIR"'
+    Pop $0
+    ${If} $0 != "0"
+      MessageBox MB_ICONSTOP "Не удалось удалить службу WDTT (код $0). Удаление прервано." /SD IDOK
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
+  ${EndIf}
   !insertmacro StopApp
   DetailPrint "Возвращаю DNS и убираю задачи, ярлыки, PATH и автозапуск…"
-  nsExec::ExecToLog /TIMEOUT=120000 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\install.ps1" -Uninstall -KeepFiles -InstallDir "$INSTDIR"'
+  nsExec::ExecToLog /TIMEOUT=120000 '"$PowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\install.ps1" -Uninstall -KeepFiles -InstallDir "$INSTDIR"'
   Pop $0
   ${If} $0 != "0"
     MessageBox MB_ICONSTOP "Не удалось вернуть настройки DNS или снять задачи (код $0). Удаление прервано, чтобы сохранить инструмент восстановления. Подробности — в %TEMP%\wdtt-install.log." /SD IDOK
@@ -136,6 +203,14 @@ Section "Uninstall"
   Delete "$INSTDIR\wdtt.exe.old-*"
   Delete "$INSTDIR\wdtt.exe.prev*"
   Delete "$INSTDIR\wdtt.exe.failed*"
+  Delete "$INSTDIR\wdtt-svc.exe"
+  Delete "$INSTDIR\wdtt-svc.exe.old-*"
+  Delete "$INSTDIR\wdtt-svc.exe.prev*"
+  Delete "$INSTDIR\wdtt-svc.exe.failed*"
+  Delete "$INSTDIR\install-svc.ps1"
+  Delete "$INSTDIR\install-svc.ps1.old-*"
+  Delete "$INSTDIR\install-svc.ps1.prev*"
+  Delete "$INSTDIR\install-svc.ps1.failed*"
   Delete "$INSTDIR\install.ps1"
   Delete "$INSTDIR\install.ps1.prev*"
   Delete "$INSTDIR\install.ps1.failed*"

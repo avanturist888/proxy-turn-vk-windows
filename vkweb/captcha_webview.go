@@ -1,6 +1,6 @@
 //go:build windows
 
-package backend
+package vkweb
 
 import (
 	"encoding/json"
@@ -17,6 +17,8 @@ import (
 	"github.com/wailsapp/go-webview2/pkg/edge"
 	"github.com/wailsapp/go-webview2/webviewloader"
 	"golang.org/x/sys/windows"
+
+	"wdtt-desktop/backend"
 )
 
 // SolveCaptchaWebView запускает WebView2-решатель капчи.
@@ -98,7 +100,7 @@ func SolveCaptchaWebView(mode, redirectURI, sessionToken string) (string, error)
 
 	webviewloader.CreateCoreWebView2EnvironmentWithOptions(
 		&captchaEnvHandler{chrome: chrome, hwnd: hwnd, result: resultCh},
-		webviewloader.WithUserDataFolder(filepath.Join(configDir(), "webview2_captcha")),
+		webviewloader.WithUserDataFolder(filepath.Join(backend.ConfigDir(), "webview2_captcha")),
 	)
 
 	// Ждём контроллер

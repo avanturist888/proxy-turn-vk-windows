@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -13,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"wdtt-desktop/control"
 	"wdtt-desktop/updater"
 	"wg-turn-client/core"
@@ -31,7 +31,8 @@ var appVersion = "2.1.6.0-dev"
 type App struct {
 	ctx         context.Context
 	store       *Store
-	orch        *Orchestrator
+	orch        *Orchestrator // nil в тонком режиме
+	svc         *serviceClient // служба, если окно работает через неё
 	trayEnabled atomic.Bool
 	trayIcon    []byte
 	closeAction atomic.Value // string: "ask" / "hide" / "exit"
@@ -95,6 +96,10 @@ func NewApp(trayIcon []byte) *App {
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
 	log.Printf("[APP] Запуск: версия %s, pid %d", appVersion, os.Getpid())
+	if a.svc != nil {
+		a.startThin()
+		return
+	}
 	// Мьютекс DNS держим всё время работы: «wdtt restore-dns» видит, что
 	// приложение запущено, и не трогает адаптеры в обход него. Если консоль
 	// как раз возвращает DNS — дожидаемся её. Без владения мьютексом
@@ -112,7 +117,7 @@ func (a *App) Startup(ctx context.Context) {
 	// закрыться — выходим без вопроса о закрытии и без ухода в трей.
 	a.stopSessionEnd = startSessionEndListener(core.RestoreDNSOnShutdown, func() {
 		a.allowExit.Store(true)
-		runtime.Quit(a.ctx)
+		ui.Quit(a.ctx)
 	})
 	a.restoreSettings()
 	a.orch = NewOrchestrator(ctx, a.onTrayUpdate)
@@ -128,21 +133,26 @@ func (a *App) OnSecondInstance() {
 	if a.ctx == nil {
 		return
 	}
-	runtime.WindowShow(a.ctx)
-	runtime.WindowUnminimise(a.ctx)
+	ui.WindowShow(a.ctx)
+	ui.WindowUnminimise(a.ctx)
 }
 
 // restoreSettings loads persisted settings and applies them to core / UI state.
 func (a *App) restoreSettings() {
 	st := a.store.GetSettings()
 	a.closeAction.Store(st.CloseAction)
+	a.applyTunnelSettings(st)
+	if st.AutoStart {
+		_ = SetAutoStart(true)
+	}
+}
+
+// applyTunnelSettings передаёт ядру сохранённые настройки туннеля.
+func (a *App) applyTunnelSettings(st AppSettings) {
 	core.SetVkAuthMode(st.VkAuthMode)
 	core.SetAccountWorkersPerHash(st.AccountWorkersPerHash)
 	core.SetObfsMode(st.ObfsMode)
 	core.SetTeamsCacheFile(filepath.Join(a.store.configDir, "teams_creds.json"))
-	if st.AutoStart {
-		_ = SetAutoStart(true)
-	}
 }
 
 // onTrayUpdate вызывается Orchestrator при обновлении статистики.
@@ -168,7 +178,7 @@ func (a *App) OnBeforeClose(ctx context.Context) bool {
 	act, _ := a.closeAction.Load().(string)
 	switch act {
 	case "hide":
-		runtime.WindowHide(ctx)
+		ui.WindowHide(ctx)
 		return true
 	case "exit":
 		// Останавливаем туннель в фоне, не блокируя закрытие окна
@@ -179,7 +189,7 @@ func (a *App) OnBeforeClose(ctx context.Context) bool {
 		}()
 		return false
 	default: // "ask"
-		runtime.EventsEmit(a.ctx, "show_close_dialog")
+		ui.EventsEmit(a.ctx, "show_close_dialog")
 		return true
 	}
 }
@@ -200,7 +210,7 @@ func (a *App) SetCloseAction(action string, remember bool) {
 	}
 	switch action {
 	case "hide":
-		runtime.WindowHide(a.ctx)
+		ui.WindowHide(a.ctx)
 	case "exit":
 		// Запускаем остановку туннеля в фоне, не блокируя закрытие окна
 		if a.orch != nil {
@@ -209,7 +219,7 @@ func (a *App) SetCloseAction(action string, remember bool) {
 		if !remember {
 			a.allowExit.Store(true)
 		}
-		runtime.Quit(a.ctx)
+		ui.Quit(a.ctx)
 	}
 }
 
@@ -277,6 +287,9 @@ func (a *App) SetAutoStartSetting(enabled bool) error {
 
 // Connect — запустить сессию.
 func (a *App) Connect(p ConnectParams) error {
+	if a.svc != nil {
+		return a.svc.do(control.Request{Cmd: control.CmdStart}, p, nil, 90*time.Second)
+	}
 	if err := a.ensureDNSLock(5 * time.Second); err != nil {
 		return err
 	}
@@ -284,38 +297,91 @@ func (a *App) Connect(p ConnectParams) error {
 }
 
 // Disconnect — остановить сессию.
-func (a *App) Disconnect() { a.orch.Stop() }
+func (a *App) Disconnect() {
+	if a.svc != nil {
+		if err := a.svc.disconnect(); err != nil {
+			ui.EventsEmit(a.ctx, "log", "ERROR", "[СЛУЖБА] "+err.Error())
+		}
+		return
+	}
+	a.orch.Stop()
+}
 
 // ForceDisconnect — принудительный сброс состояния (если сессия зависла).
 func (a *App) ForceDisconnect() {
-	if !a.orch.Stop() {
+	stopped := false
+	if a.svc != nil {
+		stopped = a.svc.disconnect() == nil
+	} else {
+		stopped = a.orch.Stop()
+	}
+	if !stopped {
 		// О завершении сообщит сама сессия, когда закончит снятие.
-		runtime.EventsEmit(a.ctx, "log", "WARN", "Туннель ещё снимается — подождите")
+		ui.EventsEmit(a.ctx, "log", "WARN", "Туннель ещё снимается — подождите")
 		return
 	}
-	runtime.EventsEmit(a.ctx, "state_changed", "disconnected")
-	runtime.EventsEmit(a.ctx, "log", "WARN", "Принудительный сброс состояния туннеля")
+	ui.EventsEmit(a.ctx, "state_changed", "disconnected")
+	ui.EventsEmit(a.ctx, "log", "WARN", "Принудительный сброс состояния туннеля")
 }
 
 // IsRunning — работает ли туннель прямо сейчас.
 // Version returns the current app version.
 func (a *App) Version() string { return appVersion }
 
-func (a *App) IsRunning() bool { return a.orch.IsRunning() }
+func (a *App) IsRunning() bool {
+	if a.svc != nil {
+		return a.svc.running()
+	}
+	return a.orch.IsRunning()
+}
 
 // Pause / Resume — doze-режим воркеров.
-func (a *App) Pause()   { a.orch.Pause() }
-func (a *App) Resume()  { a.orch.Resume() }
-func (a *App) SendCaptchaResult(token string) { a.orch.SendCaptchaResult(token) }
+func (a *App) Pause() {
+	if a.orch != nil {
+		a.orch.Pause()
+	}
+}
+
+func (a *App) Resume() {
+	if a.orch != nil {
+		a.orch.Resume()
+	}
+}
+
+func (a *App) SendCaptchaResult(token string) {
+	if a.svc != nil {
+		a.svc.submitCaptcha(token)
+		return
+	}
+	a.orch.SendCaptchaResult(token)
+}
 
 // SendTurnCreds — передаёт TURN-креды от VK-аккаунта в ядро.
-func (a *App) SendTurnCreds(payload string) { a.orch.SendTurnCreds(payload) }
+func (a *App) SendTurnCreds(payload string) {
+	if a.orch != nil {
+		a.orch.SendTurnCreds(payload)
+	}
+}
 
 // GetVkAuthMode — текущий режим VK-авторизации.
-func (a *App) GetVkAuthMode() string { return core.GetVkAuthMode() }
+func (a *App) GetVkAuthMode() string {
+	if a.svc != nil {
+		if st, err := a.svc.settings(nil); err == nil && st.VkAuthMode != nil {
+			return *st.VkAuthMode
+		}
+		return a.store.GetSettings().VkAuthMode
+	}
+	return core.GetVkAuthMode()
+}
 
 // SetVkAuthMode — установить режим VK-авторизации.
 func (a *App) SetVkAuthMode(mode string) string {
+	if a.svc != nil {
+		if st, err := a.svc.settings(&tunnelSettings{VkAuthMode: &mode}); err == nil && st.VkAuthMode != nil {
+			return *st.VkAuthMode
+		}
+		return a.GetVkAuthMode()
+	}
 	result := core.SetVkAuthMode(mode)
 	_ = a.store.UpdateSettings(func(st AppSettings) AppSettings {
 		st.VkAuthMode = result
@@ -325,11 +391,24 @@ func (a *App) SetVkAuthMode(mode string) string {
 }
 
 // GetAccountWorkersPerHash — число потоков на ссылку VK в режиме аккаунта (1..10).
-func (a *App) GetAccountWorkersPerHash() int { return core.GetAccountWorkersPerHash() }
+func (a *App) GetAccountWorkersPerHash() int {
+	if a.svc != nil {
+		if st, err := a.svc.settings(nil); err == nil && st.AccountWorkersPerHash != nil {
+			return *st.AccountWorkersPerHash
+		}
+	}
+	return core.GetAccountWorkersPerHash()
+}
 
 // SetAccountWorkersPerHash — установить и сохранить число потоков на ссылку VK
 // в режиме аккаунта (1..10; <=0 — значение по умолчанию 8).
 func (a *App) SetAccountWorkersPerHash(n int) int {
+	if a.svc != nil {
+		if st, err := a.svc.settings(&tunnelSettings{AccountWorkersPerHash: &n}); err == nil && st.AccountWorkersPerHash != nil {
+			return *st.AccountWorkersPerHash
+		}
+		return a.GetAccountWorkersPerHash()
+	}
 	result := core.SetAccountWorkersPerHash(n)
 	_ = a.store.UpdateSettings(func(st AppSettings) AppSettings {
 		st.AccountWorkersPerHash = result
@@ -340,12 +419,27 @@ func (a *App) SetAccountWorkersPerHash(n int) int {
 
 // GetObfsMode returns the current RTP masking mode (unified/audio/video).
 func (a *App) GetObfsMode() string {
+	if a.svc != nil {
+		if st, err := a.svc.settings(nil); err == nil && st.ObfsMode != nil {
+			return *st.ObfsMode
+		}
+	}
 	return core.NormalizeObfsMode(a.store.GetSettings().ObfsMode)
 }
 
 // SetObfsMode persists and applies the RTP masking mode.
 // Updates the process value only after the settings file write succeeds.
 func (a *App) SetObfsMode(mode string) (string, error) {
+	if a.svc != nil {
+		st, err := a.svc.settings(&tunnelSettings{ObfsMode: &mode})
+		if err != nil {
+			return "", err
+		}
+		if st.ObfsMode != nil {
+			mode = *st.ObfsMode
+		}
+		return mode, nil
+	}
 	normalized := core.NormalizeObfsMode(mode)
 	if err := a.store.UpdateSettings(func(st AppSettings) AppSettings {
 		st.ObfsMode = normalized
@@ -358,7 +452,7 @@ func (a *App) SetObfsMode(mode string) (string, error) {
 
 // GetVkAuthStatus — статус авторизации VK (для UI).
 func (a *App) GetVkAuthStatus() map[string]interface{} {
-	mode := core.GetVkAuthMode()
+	mode := a.GetVkAuthMode()
 	result := map[string]interface{}{
 		"mode":   mode,
 		"active": mode == "account",
@@ -379,6 +473,10 @@ func (a *App) GetVkAuthStatus() map[string]interface{} {
 // Останавливает туннель (WireGuard, DNS-прокси, маршруты), если он был активен.
 func (a *App) Shutdown(ctx context.Context) {
 	log.Printf("[APP] Завершение работы")
+	if a.svc != nil {
+		a.stopThin() // туннель остаётся у службы
+		return
+	}
 	a.stopUpdateLoop()
 	a.stopControl()
 	core.StopCaptiveWatcher()
@@ -403,13 +501,15 @@ func (a *App) Shutdown(ctx context.Context) {
 func (a *App) startTrayIfNeeded() {
 	startTray(a.trayIcon,
 		func() { // onShow — открыть/показать окно
-			runtime.WindowShow(a.ctx)
+			ui.WindowShow(a.ctx)
 		},
 		func() { // onToggle — подключиться/отключиться
-			if a.orch.IsRunning() {
+			if a.svc != nil && a.svc.running() {
+				_ = a.svc.disconnect()
+			} else if a.orch != nil && a.orch.IsRunning() {
 				a.orch.Stop()
 			} else {
-				runtime.EventsEmit(a.ctx, "tray_request_connect")
+				ui.EventsEmit(a.ctx, "tray_request_connect")
 			}
 		},
 		func() { // onQuit — закрыть приложение полностью (обходит OnBeforeClose)
@@ -417,7 +517,7 @@ func (a *App) startTrayIfNeeded() {
 				a.orch.Stop()
 			}
 			a.allowExit.Store(true)
-			runtime.Quit(a.ctx)
+			ui.Quit(a.ctx)
 		},
 	)
 }
@@ -455,22 +555,40 @@ func (a *App) CheckVPN() []string {
 
 // SaveProfile — сохранить профиль по имени.
 func (a *App) SaveProfile(name string, p ProfileData) error {
+	if a.svc != nil {
+		return a.svc.do(control.Request{Cmd: control.CmdSaveProfile, Profile: name}, p, nil, 10*time.Second)
+	}
 	return a.store.SaveProfile(name, p)
 }
 
 // GetProfile — загрузить профиль.
 func (a *App) GetProfile(name string) (*ProfileData, error) {
+	if a.svc != nil {
+		all, err := a.svc.profiles()
+		if err != nil {
+			return nil, err
+		}
+		p, ok := all[name]
+		if !ok {
+			return nil, fmt.Errorf("profile %q not found", name)
+		}
+		return &p, nil
+	}
 	return a.store.LoadProfile(name)
 }
 
 // DeleteProfile — удалить профиль.
 func (a *App) DeleteProfile(name string) error {
+	if a.svc != nil {
+		_, err := a.svc.call(control.Request{Cmd: control.CmdDeleteProfile, Profile: name}, 10*time.Second)
+		return err
+	}
 	return a.store.DeleteProfile(name)
 }
 
 // ListProfiles — список имён сохранённых профилей.
 func (a *App) ListProfiles() []string {
-	all, err := a.store.ListProfiles()
+	all, err := a.allProfiles()
 	if err != nil {
 		return nil
 	}
@@ -483,7 +601,14 @@ func (a *App) ListProfiles() []string {
 
 // ListProfilesMap returns all profiles keyed by name (useful for the UI).
 func (a *App) ListProfilesMap() map[string]ProfileData {
-	all, _ := a.store.ListProfiles()
+	all, _ := a.allProfiles()
 	return all
+}
+
+func (a *App) allProfiles() (map[string]ProfileData, error) {
+	if a.svc != nil {
+		return a.svc.profiles()
+	}
+	return a.store.ListProfiles()
 }
 

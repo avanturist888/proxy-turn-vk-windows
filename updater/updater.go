@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -763,13 +764,12 @@ func downloadAndHash(ctx context.Context, cfg Config, rawURL, dstPath string, li
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// companionFiles are installed next to wdtt.exe and are updated together with it
+// wherever they are present, so an installation never mixes versions.
+var companionFiles = []string{"cli/wdtt.exe", "install.ps1", ServiceExe, "install-svc.ps1"}
+
 func isAllowlistedRelPath(rel string) bool {
-	switch rel {
-	case "wdtt.exe", "cli/wdtt.exe", "install.ps1":
-		return true
-	default:
-		return false
-	}
+	return rel == "wdtt.exe" || slices.Contains(companionFiles, rel)
 }
 
 func normalizeZipEntry(name string) (string, bool) {
@@ -911,8 +911,8 @@ func hashFileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// ApplyPending atomically replaces targetExe (and adjacent cli/wdtt.exe and install.ps1
-// if they already exist in an installed layout) with verified staged files.
+// ApplyPending atomically replaces targetExe (and the companion files that already
+// exist in an installed layout) with verified staged files.
 // On any error, all swapped files are rolled back before returning.
 func ApplyPending(cfg Config, targetExe string, p *PendingUpdate) (*SwapBackup, error) {
 	if err := VerifyPending(cfg, p); err != nil {
@@ -928,7 +928,7 @@ func ApplyPending(cfg Config, targetExe string, p *PendingUpdate) (*SwapBackup, 
 		return nil, ErrVersionFailed
 	}
 
-	// 2. Build file plan: always targetExe; optional cli\wdtt.exe & install.ps1 only if already present.
+	// 2. Build file plan: always targetExe; companion files only if already present.
 	type filePlan struct {
 		src          string
 		dst          string
@@ -942,7 +942,7 @@ func ApplyPending(cfg Config, targetExe string, p *PendingUpdate) (*SwapBackup, 
 			expectedHash: p.Files["wdtt.exe"],
 		},
 	}
-	for _, opt := range []string{"cli/wdtt.exe", "install.ps1"} {
+	for _, opt := range companionFiles {
 		hash := p.Files[opt]
 		if hash == "" {
 			continue
@@ -1043,14 +1043,13 @@ func CheckBootHealthAndRollback(cfg Config, currentVersion, targetExe string) (b
 	return true, nil
 }
 
-// RestoreBackupFiles restores .prev backups onto targetExe (and adjacent cli/wdtt.exe, install.ps1).
+// RestoreBackupFiles restores .prev backups onto targetExe (and its companion files).
 func RestoreBackupFiles(targetExe string) error {
 	targetExe = filepath.Clean(targetExe)
 	dir := filepath.Dir(targetExe)
-	targets := []string{
-		targetExe,
-		filepath.Join(dir, "cli", "wdtt.exe"),
-		filepath.Join(dir, "install.ps1"),
+	targets := []string{targetExe}
+	for _, rel := range companionFiles {
+		targets = append(targets, filepath.Join(dir, filepath.FromSlash(rel)))
 	}
 	restoredPrimary := false
 	var firstErr error
@@ -1248,8 +1247,10 @@ func CleanupBackupFiles(targetExe string) {
 	dir := filepath.Dir(targetExe)
 	base := filepath.Base(targetExe)
 	removeMatchingBackups(dir, base)
-	removeMatchingBackups(dir, "install.ps1")
-	removeMatchingBackups(filepath.Join(dir, "cli"), "wdtt.exe")
+	for _, rel := range companionFiles {
+		path := filepath.Join(dir, filepath.FromSlash(rel))
+		removeMatchingBackups(filepath.Dir(path), filepath.Base(path))
+	}
 }
 
 func removeMatchingBackups(dir, base string) {

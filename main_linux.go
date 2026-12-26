@@ -11,6 +11,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/linux"
 
 	"wdtt-desktop/backend"
+	"wdtt-desktop/wailsui"
 )
 
 //go:embed all:frontend/dist
@@ -26,6 +27,7 @@ var serverBinary []byte
 var trayIcon []byte
 
 func main() {
+	backend.SetUI(wailsui.Runtime{})
 	backend.Init(deployScript, serverBinary)
 	app := backend.NewApp(trayIcon)
 

@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"wdtt-desktop/control"
 	"wg-turn-client/core"
 )
@@ -118,7 +117,7 @@ func (a *App) connectIfRequested() {
 			}
 			a.uiConnectRequested.Store(true)
 			if a.ctx != nil {
-				runtime.EventsEmit(a.ctx, "startup_request_connect")
+				ui.EventsEmit(a.ctx, "startup_request_connect")
 			}
 		} else if err != nil {
 			log.Printf("[CTL] Подключение при запуске не удалось: %v", err)
@@ -137,6 +136,10 @@ func (a *App) TakeConnectRequest() bool {
 // подписки (PeerAddr != "") возвращает пустую строку, чтобы окно сохранило
 // собственный выбор подписки в localStorage.
 func (a *App) GetLastSelectedProfile() string {
+	if a.svc != nil {
+		st, _ := a.svc.settings(nil)
+		return st.Selected
+	}
 	if a.orch == nil {
 		return ""
 	}
@@ -228,10 +231,10 @@ func (a *App) handleControl(req control.Request) control.Response {
 		if req.Cmd == control.CmdStart && a.orch.IsRunning() && (target == "" || target == cur) {
 			return ok("уже подключено или подключается")
 		}
-		runtime.EventsEmit(a.ctx, "log", "INFO", "[CTL] Команда из консоли: "+req.Cmd+" "+target)
+		ui.EventsEmit(a.ctx, "log", "INFO", "[CTL] Команда из консоли: "+req.Cmd+" "+target)
 		if err := a.orch.SwitchTo(target); err != nil {
 			if err == errNoLastParams && req.Cmd == control.CmdStart {
-				runtime.EventsEmit(a.ctx, "tray_request_connect", target)
+				ui.EventsEmit(a.ctx, "tray_request_connect", target)
 				return ok("подключаю из окна (параметров прошлого подключения ещё нет)")
 			}
 			return fail(err.Error())
@@ -258,8 +261,8 @@ func (a *App) handleControl(req control.Request) control.Response {
 		return ok("туннель отключён")
 
 	case control.CmdShow:
-		runtime.WindowShow(a.ctx)
-		runtime.WindowUnminimise(a.ctx)
+		ui.WindowShow(a.ctx)
+		ui.WindowUnminimise(a.ctx)
 		return ok("")
 
 	case control.CmdRestoreDNS:
@@ -301,7 +304,7 @@ func (a *App) quitApp() {
 	if a.quitAppFn != nil {
 		a.quitAppFn()
 	} else if a.ctx != nil {
-		runtime.Quit(a.ctx)
+		ui.Quit(a.ctx)
 	}
 }
 

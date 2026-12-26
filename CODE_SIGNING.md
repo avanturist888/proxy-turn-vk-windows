@@ -12,7 +12,9 @@ certificate by [SignPath Foundation](https://signpath.org).
 Only artifacts produced by the release workflow of this repository:
 
 - `wdtt.exe` — the desktop application;
+- `wdtt-svc.exe` — the Windows service;
 - `cli\wdtt.exe` — the console utility;
+- `install.ps1`, `install-svc.ps1` — the installation scripts;
 - `wdtt-setup-windows-amd64.exe` — the installer.
 
 Nothing built outside this repository's CI is signed. Each release lists

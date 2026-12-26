@@ -1,6 +1,6 @@
 //go:build windows
 
-package backend
+package vkweb
 
 import (
 	"context"
@@ -23,12 +23,13 @@ import (
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/sys/windows"
 
+	"wdtt-desktop/backend"
 	"wg-turn-client/core"
 )
 
 // Окно VK (WebView2) нужно для режима «Аккаунт»: TURN-креды звонка выдаёт
 // страница m.vk.com/call/join/<hash> залогиненному пользователю. Вход
-// сохраняется в профиле WebView2 (configDir()/webview2), поэтому обычно креды
+// сохраняется в профиле WebView2 (backend.ConfigDir()/webview2), поэтому обычно креды
 // приходят тихо, в скрытом окне. Окно показывается, только если VK просит
 // войти или креды не пришли за vkSilentGrace.
 
@@ -71,8 +72,8 @@ func releaseVkWebView() { <-vkWebViewLock }
 func vkLogf(format string, args ...interface{}) {
 	msg := fmt.Sprintf("[VK Auth] "+format, args...)
 	log.Printf("%s", msg)
-	// Во время сессии log уже идёт в UI (wailsLogWriter) — не дублируем.
-	if _, inSession := log.Writer().(*wailsLogWriter); inSession {
+	// Во время сессии log уже идёт в UI  — не дублируем.
+	if backend.SessionLogActive() {
 		return
 	}
 	if ctx := vkAuth.appCtx(); ctx != nil {
@@ -101,7 +102,7 @@ func FetchVkAccountTurnCreds(ctx context.Context, appCtx context.Context, hash s
 	creds, apiErr := vkAPI.join(ctx, hash)
 	if apiErr == nil {
 		vkLogf("TURN-креды аккаунта получены через API за %d мс (ссылка %s, urls=%d)",
-			time.Since(started).Milliseconds(), shortHash(hash), len(creds.URLs))
+			time.Since(started).Milliseconds(), backend.ShortHash(hash), len(creds.URLs))
 		return creds.User, creds.Pass, creds.URLs, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -109,7 +110,7 @@ func FetchVkAccountTurnCreds(ctx context.Context, appCtx context.Context, hash s
 	}
 	var dead *core.CallUnavailableError
 	if errors.As(apiErr, &dead) {
-		vkLogf("Звонок недоступен (ссылка %s): %v", shortHash(hash), apiErr)
+		vkLogf("Звонок недоступен (ссылка %s): %v", backend.ShortHash(hash), apiErr)
 		return "", "", nil, apiErr
 	}
 	vkLogf("Вход через API не удался (%v) — открываю окно VK", apiErr)
@@ -132,7 +133,7 @@ func FetchVkAccountTurnCreds(ctx context.Context, appCtx context.Context, hash s
 		startURL:      vkCallJoinURL + hash,
 		onInteractive: onInteractive,
 	}
-	vkLogf("Получение TURN-кредов аккаунта (ссылка %s)", shortHash(hash))
+	vkLogf("Получение TURN-кредов аккаунта (ссылка %s)", backend.ShortHash(hash))
 	creds, err = runVkWebViewSession(ctx, s)
 	if err != nil {
 		vkLogf("Окно VK завершилось без кредов: %v", err)
@@ -140,36 +141,6 @@ func FetchVkAccountTurnCreds(ctx context.Context, appCtx context.Context, hash s
 	}
 	vkLogf("TURN-креды аккаунта получены (urls=%d)", len(creds.URLs))
 	return creds.User, creds.Pass, creds.URLs, nil
-}
-
-// VkLogin — явный вход в аккаунт VK (кнопка в настройках): видимое окно
-// m.vk.com, закрывается само после входа. Результат — событие vk_login_done
-// ("ok" или "").
-func (a *App) VkLogin() error {
-	vkAuth.setAppCtx(a.ctx)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				vkLogf("PANIC: %v", r)
-			}
-		}()
-		ctx, cancel := context.WithTimeout(a.ctx, vkLoginTimeout)
-		defer cancel()
-		result := ""
-		if err := acquireVkWebView(ctx); err == nil {
-			s := &vkWebSession{mode: vkModeLogin, startURL: vkLoginURL}
-			_, err = runVkWebViewSession(ctx, s)
-			releaseVkWebView()
-			if err == nil {
-				result = "ok"
-				vkLogf("Вход в VK выполнен")
-			} else {
-				vkLogf("Вход в VK не завершён: %v", err)
-			}
-		}
-		wailsRuntime.EventsEmit(a.ctx, "vk_login_done", result)
-	}()
-	return nil
 }
 
 type vkWindowMode int
@@ -314,7 +285,7 @@ func (s *vkWebSession) run(ctx context.Context) (turnCredsPayload, error) {
 
 	if err := webviewloader.CreateCoreWebView2EnvironmentWithOptions(
 		&vkEnvHandler{chrome: chrome, errCh: envErr},
-		webviewloader.WithUserDataFolder(filepath.Join(configDir(), "webview2")),
+		webviewloader.WithUserDataFolder(filepath.Join(backend.ConfigDir(), "webview2")),
 	); err != nil {
 		return none, fmt.Errorf("WebView2 environment: %w", err)
 	}

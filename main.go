@@ -13,6 +13,8 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 
 	"wdtt-desktop/backend"
+	"wdtt-desktop/vkweb"
+	"wdtt-desktop/wailsui"
 )
 
 //go:embed all:frontend/dist
@@ -28,24 +30,33 @@ var serverBinary []byte
 var trayIcon []byte
 
 func main() {
+	// Окна и авторизация VK. backend от Wails и WebView2 не зависит.
+	backend.SetUI(wailsui.Runtime{})
+	backend.SetAuthUI(vkweb.UI{})
 	// Если процесс запущен предыдущей версией во время обновления — ждём её выхода,
 	// чтобы SingleInstanceLock и канал управления освободились без гонки.
 	backend.WaitForParentExitIfRequested(os.Args[1:])
 	// Без прав администратора туннель не поднять: передаём запуск задаче
 	// планировщика (без UAC) или уже запущенному окну.
 	backend.RequestConnectIfFlagged(os.Args[1:])
-	if backend.HandOffIfNotElevated() {
+	// Установлена служба — окну права не нужны: туннель держит она.
+	thin := backend.ServiceAvailable()
+	if !thin && backend.HandOffIfNotElevated() {
 		return
 	}
 	backend.InstallCrashLog()
 	backend.InstallStartupLog()
 	// Если в фоне уже скачано и проверено обновление — тихо подменяем бинарники
 	// до старта окна и VPN, и сразу запускаем новую версию.
-	if backend.ApplyPendingUpdateOnStartup(os.Args[1:]) {
+	if !thin && backend.ApplyPendingUpdateOnStartup(os.Args[1:]) {
 		return
 	}
 	backend.Init(deployScript, serverBinary)
-	app := backend.NewApp(trayIcon)
+	newApp := backend.NewApp
+	if thin {
+		newApp = backend.NewThinApp
+	}
+	app := newApp(trayIcon)
 
 	err := wails.Run(&options.App{
 		Title:     "WDTT",

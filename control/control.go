@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -45,6 +47,15 @@ type Request struct {
 	Profile    string `json:"profile,omitempty"`
 	Prerelease bool   `json:"prerelease,omitempty"`
 	CheckOnly  bool   `json:"checkOnly,omitempty"`
+
+	// Поля команд службы (см. service.go); прежние приложения их не читают.
+	Force  bool            `json:"force,omitempty"`  // apply-update: снять карантин версии
+	Params json.RawMessage `json:"params,omitempty"` // тело команды
+	Auth   *AuthResult     `json:"auth,omitempty"`   // submit-auth
+	Client string          `json:"client,omitempty"` // events: ID читающего окна
+	Since  int64           `json:"since,omitempty"`  // events: последнее полученное событие
+	WaitMs int             `json:"waitMs,omitempty"` // events: сколько ждать новых
+	Lines  int             `json:"lines,omitempty"`  // logs: сколько последних строк
 }
 
 type UpdateResult struct {
@@ -63,6 +74,12 @@ type Response struct {
 	Message string        `json:"message,omitempty"`
 	Status  *Status       `json:"status,omitempty"`
 	Update  *UpdateResult `json:"update,omitempty"`
+
+	// Ответы команд службы (см. service.go).
+	Service   *ServiceInfo    `json:"service,omitempty"`
+	SvcUpdate *UpdateState    `json:"svcUpdate,omitempty"`
+	Events    *EventBatch     `json:"events,omitempty"`
+	Data      json.RawMessage `json:"data,omitempty"`
 }
 
 // Состояния туннеля в Status.State.
@@ -96,30 +113,46 @@ type ProfileInfo struct {
 // Handler обрабатывает запрос в приложении.
 type Handler func(Request) Response
 
+const (
+	// maxRequestBytes — предел запроса: канал службы читает SYSTEM, и клиент
+	// без прав не должен занимать его память.
+	maxRequestBytes = 1 << 20
+	// maxConns — предел одновременных клиентов канала.
+	maxConns = 64
+	// requestReadTimeout — сколько ждём строку запроса от клиента.
+	requestReadTimeout = 15 * time.Second
+)
+
 // Serve обслуживает соединения слушателя до его закрытия.
 func Serve(l net.Listener, h Handler) {
+	slots := make(chan struct{}, maxConns)
 	for {
+		slots <- struct{}{}
 		c, err := l.Accept()
 		if err != nil {
 			return
 		}
-		go serveConn(c, h)
+		go func() {
+			defer func() { <-slots }()
+			serveConn(c, h)
+		}()
 	}
 }
 
 func serveConn(c net.Conn, h Handler) {
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(2 * time.Minute))
-	line, err := bufio.NewReader(c).ReadBytes('\n')
+	_ = c.SetDeadline(time.Now().Add(requestReadTimeout))
+	line, err := bufio.NewReader(io.LimitReader(c, maxRequestBytes)).ReadBytes('\n')
 	if err != nil && len(line) == 0 {
 		return
 	}
+	_ = c.SetDeadline(time.Now().Add(2 * time.Minute))
 	var req Request
 	var resp Response
 	if err := json.Unmarshal(line, &req); err != nil {
 		resp = Response{Error: "неверный запрос: " + err.Error()}
 	} else {
-		if req.Cmd == CmdUpdate {
+		if req.Cmd == CmdUpdate || req.Cmd == CmdApplyUpdate {
 			_ = c.SetDeadline(time.Now().Add(6 * time.Minute))
 		}
 		resp = safeHandle(h, req)
@@ -137,6 +170,12 @@ func safeHandle(h Handler, req Request) (resp Response) {
 	return h(req)
 }
 
+// pipeConn — клиентская сторона канала.
+type pipeConn interface {
+	io.ReadWriteCloser
+	SetDeadline(time.Time) error
+}
+
 // ErrNotRunning — канала нет: приложение не запущено.
 var ErrNotRunning = errors.New("приложение WDTT не запущено")
 
@@ -144,6 +183,10 @@ var ErrNotRunning = errors.New("приложение WDTT не запущено"
 // ErrNotRunning) — канала нет, приложение не запущено; другая ошибка —
 // приложение есть, но не ответило как надо (зависло, занято, сбой ответа).
 func Call(req Request, timeout time.Duration) (Response, error) {
+	return call(req, timeout, dial)
+}
+
+func call(req Request, timeout time.Duration, dial func(string, time.Duration) (pipeConn, error)) (Response, error) {
 	c, err := dial(PipeName(), 2*time.Second)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -191,8 +234,25 @@ func WriteFileAtomic(path string, data []byte) error {
 	return err
 }
 
-// ConfigDir — %APPDATA%\wdtt, общий для приложения и консольной утилиты.
+// configDirOverride — папка настроек службы вместо %APPDATA%\wdtt.
+var configDirOverride atomic.Pointer[string]
+
+// SetConfigDir переносит настройки процесса в dir (служба хранит их в своём
+// защищённом каталоге); пустая строка возвращает папку пользователя.
+func SetConfigDir(dir string) {
+	if dir == "" {
+		configDirOverride.Store(nil)
+		return
+	}
+	configDirOverride.Store(&dir)
+}
+
+// ConfigDir — %APPDATA%\wdtt, общий для приложения и консольной утилиты, или
+// папка, заданная SetConfigDir.
 func ConfigDir() string {
+	if p := configDirOverride.Load(); p != nil {
+		return *p
+	}
 	base, err := os.UserConfigDir()
 	if err != nil {
 		base = os.Getenv("HOME")

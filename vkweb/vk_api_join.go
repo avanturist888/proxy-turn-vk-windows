@@ -1,4 +1,4 @@
-package backend
+package vkweb
 
 import (
 	"context"
@@ -36,6 +36,7 @@ const (
 	// vkAPIJoinTimeout — предел всей попытки: дальше быстрее окно VK.
 	vkAPIJoinTimeout = 25 * time.Second
 	vkAPIMaxBody     = 1 << 20
+	okAppKey         = "CGMMEJLGDIHBABABA"
 	vkBrowserUA      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
 )
 

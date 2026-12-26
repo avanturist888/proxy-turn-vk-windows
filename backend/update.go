@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"wdtt-desktop/control"
 	"wdtt-desktop/updater"
 	"wg-turn-client/core"
@@ -152,6 +151,10 @@ func applyPendingUpdateOnStartupWithCfg(cfg updater.Config, currentVersion strin
 
 // CheckUpdate checks GitHub latest release for a newer version matching OS/arch.
 func (a *App) CheckUpdate() UpdateInfo {
+	if a.svc != nil {
+		_, info := a.checkThroughService(false)
+		return releaseToUpdateInfo(info)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	info, err := updater.CheckRelease(ctx, a.updaterConfig(), appVersion, false)
@@ -192,7 +195,7 @@ func (a *App) setUpdateStatus(st UpdateStatus) {
 	a.updateStatus = st
 	a.updateMu.Unlock()
 	if a.ctx != nil {
-		runtime.EventsEmit(a.ctx, "update_status", st)
+		ui.EventsEmit(a.ctx, "update_status", st)
 	}
 }
 
@@ -206,8 +209,8 @@ func (a *App) notifyUpdatePromptOnce(info updater.ReleaseInfo, st UpdateStatus) 
 	if already || a.ctx == nil {
 		return
 	}
-	runtime.EventsEmit(a.ctx, "update_available", info.Version, info.URL, info.Body, info.AssetURL)
-	runtime.EventsEmit(a.ctx, "update_prompt", st)
+	ui.EventsEmit(a.ctx, "update_available", info.Version, info.URL, info.Body, info.AssetURL)
+	ui.EventsEmit(a.ctx, "update_prompt", st)
 }
 
 // CheckUpdateNow performs an explicit user-initiated release check.
@@ -220,6 +223,11 @@ func (a *App) CheckUpdateNow(prerelease bool) UpdateStatus {
 	}
 
 	a.setUpdateStatus(UpdateStatus{State: "checking"})
+	if a.svc != nil {
+		st, _ := a.checkThroughService(prerelease)
+		a.setUpdateStatus(st)
+		return st
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -266,6 +274,9 @@ func (a *App) CheckUpdateNow(prerelease bool) UpdateStatus {
 // atomically swaps binaries with rollback on error, and relaunches the updated version.
 // Explicit user clicks clear any prior crash-loop block for the target version.
 func (a *App) InstallUpdate(prerelease bool) error {
+	if a.svc != nil {
+		return a.installThroughService(prerelease)
+	}
 	if a.updateApplied.Load() {
 		return nil
 	}

@@ -1,6 +1,6 @@
 //go:build windows
 
-package backend
+package vkweb
 
 import (
 	"bytes"
@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"wdtt-desktop/backend"
 	"wg-turn-client/core"
 )
 
@@ -428,12 +429,12 @@ func TestVkAPIJoinRedactsSecrets(t *testing.T) {
 
 	// shortHash не раскрывает байты ни длинного, ни короткого приглашения.
 	for _, h := range []string{testHash, "abcd", "ab"} {
-		tag := shortHash(h)
+		tag := backend.ShortHash(h)
 		if !strings.HasPrefix(tag, "#") || len(tag) != 7 {
-			t.Fatalf("shortHash(%q) = %q, want 6-hex #tag", h, tag)
+			t.Fatalf("backend.ShortHash(%q) = %q, want 6-hex #tag", h, tag)
 		}
 		if strings.Contains(tag, h) || (len(h) >= 4 && strings.Contains(tag, h[:4])) {
-			t.Fatalf("shortHash(%q) leaked invite bytes: %q", h, tag)
+			t.Fatalf("backend.ShortHash(%q) leaked invite bytes: %q", h, tag)
 		}
 	}
 

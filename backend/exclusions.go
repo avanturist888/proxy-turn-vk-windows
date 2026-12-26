@@ -20,7 +20,7 @@ import (
 
 // GetExcludeDomains возвращает текущий список исключённых доменов.
 func (a *App) GetExcludeDomains() []string {
-	domains, err := core.LoadExcludeDomains(configDir())
+	domains, err := a.loadExcludeDomains()
 	if err != nil {
 		log.Printf("[EXCL] Ошибка загрузки exclude_domains.json: %v", err)
 		return []string{}
@@ -40,7 +40,7 @@ func (a *App) AddExcludeDomain(domain string) error {
 		return err
 	}
 
-	domains, err := core.LoadExcludeDomains(configDir())
+	domains, err := a.loadExcludeDomains()
 	if err != nil {
 		return err
 	}
@@ -50,7 +50,7 @@ func (a *App) AddExcludeDomain(domain string) error {
 		}
 	}
 	domains = append(domains, domain)
-	if err := core.SaveExcludeDomains(configDir(), domains); err != nil {
+	if err := a.storeExcludeDomains(domains); err != nil {
 		return err
 	}
 	log.Printf("[EXCL] Добавлен домен: %s (всего: %d)", domain, len(domains))
@@ -62,7 +62,7 @@ func (a *App) AddExcludeDomain(domain string) error {
 func (a *App) RemoveExcludeDomain(domain string) error {
 	domain = normalizeDomain(domain)
 
-	domains, err := core.LoadExcludeDomains(configDir())
+	domains, err := a.loadExcludeDomains()
 	if err != nil {
 		return err
 	}
@@ -78,7 +78,7 @@ func (a *App) RemoveExcludeDomain(domain string) error {
 	if !found {
 		return nil
 	}
-	if err := core.SaveExcludeDomains(configDir(), out); err != nil {
+	if err := a.storeExcludeDomains(out); err != nil {
 		return err
 	}
 	log.Printf("[EXCL] Удалён домен: %s (осталось: %d)", domain, len(out))
@@ -99,11 +99,29 @@ func (a *App) SaveExcludeDomains(domains []string) error {
 		}
 		clean = append(clean, d)
 	}
-	if err := core.SaveExcludeDomains(configDir(), clean); err != nil {
+	if err := a.storeExcludeDomains(clean); err != nil {
 		return err
 	}
 	log.Printf("[EXCL] Список исключений заменён (%d доменов)", len(clean))
 	return nil
+}
+
+func (a *App) loadExcludeDomains() ([]string, error) {
+	if a.svc != nil {
+		return a.svc.exclusions(nil)
+	}
+	return core.LoadExcludeDomains(configDir())
+}
+
+func (a *App) storeExcludeDomains(domains []string) error {
+	if a.svc != nil {
+		if domains == nil {
+			domains = []string{} // пустой список — тоже замена
+		}
+		_, err := a.svc.exclusions(domains)
+		return err
+	}
+	return core.SaveExcludeDomains(configDir(), domains)
 }
 
 // normalizeDomain приводит домен к каноническому виду (lowercase, trim).

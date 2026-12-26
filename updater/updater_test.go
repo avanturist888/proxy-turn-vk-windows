@@ -341,6 +341,9 @@ func TestApplyPendingInstalledLayoutAndRollback(t *testing.T) {
 	_ = os.WriteFile(guiPath, oldGUI, 0755)
 	_ = os.WriteFile(cliPath, oldCLI, 0755)
 	_ = os.WriteFile(scriptPath, oldScript, 0644)
+	svcPath := filepath.Join(installDir, ServiceExe)
+	oldSvc, newSvc := []byte("MZ-old-svc"), []byte("MZ-new-svc-21")
+	_ = os.WriteFile(svcPath, oldSvc, 0755)
 
 	newGUI := []byte("MZ-new-gui-21")
 	newCLI := []byte("MZ-new-cli-21")
@@ -349,6 +352,7 @@ func TestApplyPendingInstalledLayoutAndRollback(t *testing.T) {
 		"wdtt.exe":     newGUI,
 		"cli/wdtt.exe": newCLI,
 		"install.ps1":  newScript,
+		ServiceExe:     newSvc,
 	})
 
 	backup, err := ApplyPending(cfg, guiPath, pending)
@@ -358,6 +362,7 @@ func TestApplyPendingInstalledLayoutAndRollback(t *testing.T) {
 	assertFileBytes(t, guiPath, newGUI)
 	assertFileBytes(t, cliPath, newCLI)
 	assertFileBytes(t, scriptPath, newScript)
+	assertFileBytes(t, svcPath, newSvc)
 
 	if err := RollbackSwap(backup); err != nil {
 		t.Fatalf("RollbackSwap: %v", err)
@@ -365,6 +370,7 @@ func TestApplyPendingInstalledLayoutAndRollback(t *testing.T) {
 	assertFileBytes(t, guiPath, oldGUI)
 	assertFileBytes(t, cliPath, oldCLI)
 	assertFileBytes(t, scriptPath, oldScript)
+	assertFileBytes(t, svcPath, oldSvc)
 }
 
 func TestApplyPendingPortableSingleFile(t *testing.T) {

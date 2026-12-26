@@ -19,7 +19,7 @@ import type { LogLevel } from './lib/stores/logStore';
 import { EventsOn } from '../wailsjs/runtime/runtime';
 import { serverStore, selectionStore, settingsStore } from './lib/store';
 import { stripVkUrl } from './lib/utils/qwdttParser';
-import { ListProfilesMap, SetTrayEnabled, SetCloseAction, SetCloseActionPreference, GetUpdateStatus, InstallUpdate } from '../wailsjs/go/backend/App';
+import { ListProfilesMap, SetTrayEnabled, SetCloseAction, SetCloseActionPreference, GetCurrentState, InstallUpdate } from '../wailsjs/go/backend/App';
 import { backend } from '../wailsjs/go/models';
 
 function useWdttPaste() {
@@ -40,6 +40,50 @@ function useWdttPaste() {
   }, []);
 }
 
+function applyTunnelStatus(s: string) {
+  if (s === 'running') { tunnelStore.set('connected'); logStore.push('INFO', '✓ Туннель активен'); }
+  else if (s === 'connecting') { tunnelStore.set('connecting'); logStore.push('INFO', '⟳ Подключение...'); }
+  else if (s === 'reconnecting') { tunnelStore.set('reconnecting'); logStore.push('WARN', '⟳ Обрыв — переподключение...'); pipelineStore.hide(); }
+  else if (s === 'stopped' || s === 'error' || s === 'disconnected') { tunnelStore.set('idle'); logStore.push('INFO', '— Отключено'); pipelineStore.hideIfNotFailed(); }
+}
+
+// Сервер, к которому подключён бэкенд (переключили из консоли или до открытия
+// окна), делаем выбранным; профиля, которого в окне ещё нет, — добавляем.
+async function selectActiveProfile(targetName: string) {
+  if (!targetName) return;
+  try {
+    const profs = await ListProfilesMap();
+    if (profs) {
+      const all = serverStore.getAll();
+      let changed = false;
+      for (const s of all) {
+        if (s.subscriptionId || profs[s.name]) continue;
+        const match = Object.entries(profs).filter(([n, p]) => p.peer === s.host && !all.some(x => x.name === n));
+        if (match.length === 1) { s.name = match[0][0]; changed = true; }
+      }
+      const basePower = all.find(s => !s.subscriptionId)?.power ?? 9;
+      for (const [n, p] of Object.entries(profs)) {
+        if (!p.peer || all.some(s => !s.subscriptionId && s.name === n)) continue;
+        const clean = (p.hashes || []).map(stripVkUrl).filter(Boolean);
+        all.push({
+          id: crypto.randomUUID(), name: n, host: p.peer, password: p.password || '',
+          hashes: [clean[0] ?? '', clean[1] ?? '', clean[2] ?? '', clean[3] ?? ''],
+          useGlobalHashes: clean.length === 0, power: basePower,
+        });
+        changed = true;
+      }
+      if (changed) serverStore.save(all);
+    }
+  } catch {
+    // ignore
+  }
+  const s = serverStore.getAll().find(x => !x.subscriptionId && x.name === targetName);
+  if (s) {
+    selectionStore.set(s.id);
+    window.dispatchEvent(new CustomEvent('wdtt_profile_switched', { detail: s.id }));
+  }
+}
+
 function useWailsEvents() {
   useEffect(() => {
     // Ошибка схемы останавливает подключение — показываем причину тостом,
@@ -52,13 +96,7 @@ function useWailsEvents() {
       EventsOn('error', (msg: unknown) => {
         logStore.push('ERROR', String(msg ?? ''));
       }),
-      EventsOn('state_changed', (status: unknown) => {
-        const s = String(status ?? '');
-        if (s === 'running') { tunnelStore.set('connected'); logStore.push('INFO', '✓ Туннель активен'); }
-        else if (s === 'connecting') { tunnelStore.set('connecting'); logStore.push('INFO', '⟳ Подключение...'); }
-        else if (s === 'reconnecting') { tunnelStore.set('reconnecting'); logStore.push('WARN', '⟳ Обрыв — переподключение...'); pipelineStore.hide(); }
-        else if (s === 'stopped' || s === 'error' || s === 'disconnected') { tunnelStore.set('idle'); logStore.push('INFO', '— Отключено'); pipelineStore.hideIfNotFailed(); }
-      }),
+      EventsOn('state_changed', (status: unknown) => applyTunnelStatus(String(status ?? ''))),
       EventsOn('pipeline_state', (payload: unknown) => {
         const p = payload && typeof payload === 'object' ? payload : {};
         const next = {
@@ -92,41 +130,7 @@ function useWailsEvents() {
         }
         window.dispatchEvent(new CustomEvent('captcha_required', { detail: str }));
       }),
-      EventsOn('profile_switched', async (name: unknown) => {
-        const targetName = String(name ?? '');
-        if (!targetName) return;
-        try {
-          const profs = await ListProfilesMap();
-          if (profs) {
-            const all = serverStore.getAll();
-            let changed = false;
-            for (const s of all) {
-              if (s.subscriptionId || profs[s.name]) continue;
-              const match = Object.entries(profs).filter(([n, p]) => p.peer === s.host && !all.some(x => x.name === n));
-              if (match.length === 1) { s.name = match[0][0]; changed = true; }
-            }
-            const basePower = all.find(s => !s.subscriptionId)?.power ?? 9;
-            for (const [n, p] of Object.entries(profs)) {
-              if (!p.peer || all.some(s => !s.subscriptionId && s.name === n)) continue;
-              const clean = (p.hashes || []).map(stripVkUrl).filter(Boolean);
-              all.push({
-                id: crypto.randomUUID(), name: n, host: p.peer, password: p.password || '',
-                hashes: [clean[0] ?? '', clean[1] ?? '', clean[2] ?? '', clean[3] ?? ''],
-                useGlobalHashes: clean.length === 0, power: basePower,
-              });
-              changed = true;
-            }
-            if (changed) serverStore.save(all);
-          }
-        } catch {
-          // ignore
-        }
-        const s = serverStore.getAll().find(x => !x.subscriptionId && x.name === targetName);
-        if (s) {
-          selectionStore.set(s.id);
-          window.dispatchEvent(new CustomEvent('wdtt_profile_switched', { detail: s.id }));
-        }
-      }),
+      EventsOn('profile_switched', (name: unknown) => { void selectActiveProfile(String(name ?? '')); }),
     ];
     return () => offs.forEach(off => off());
   }, []);
@@ -145,19 +149,16 @@ export default function App() {
     const s = settingsStore.get();
     SetTrayEnabled(s.tray);
     SetCloseActionPreference(s.closeAction);
-    GetUpdateStatus().then(st => {
-      if (st && st.version && (st.state === 'ready' || st.state === 'available')) {
-        setUpdateStatus(st);
-        if (st.state === 'ready') setShowUpdateModal(true);
-      }
-    }).catch(() => {});
   }, []);
 
   useEffect(() => {
     const off1 = EventsOn('show_close_dialog', () => setCloseDialog(true));
     const off2 = EventsOn('captcha_required', () => setShowCaptcha(true));
+    let disposed = false;
+    let updateSeen = false;
     const off3 = EventsOn('update_status', (payload: unknown) => {
       if (!payload || typeof payload !== 'object') return;
+      updateSeen = true;
       const st = backend.UpdateStatus.createFrom(payload);
       setUpdateStatus(st);
     });
@@ -173,7 +174,25 @@ export default function App() {
       setShowUpdateModal(true);
     };
     window.addEventListener('wdtt_open_update_modal', onOpenModal);
+    // Все слушатели (и здесь, и в useWailsEvents) уже подписаны — берём снимок
+    // того, что произошло до загрузки окна: туннель службы мог работать давно.
+    // Событие или действие пользователя, пришедшее раньше ответа, новее снимка.
+    const revision = tunnelStore.revision();
+    GetCurrentState().then(st => {
+      if (disposed || !st) return;
+      tunnelStore.setService(st.service);
+      if (tunnelStore.revision() === revision && st.state !== 'disconnected') {
+        applyTunnelStatus(st.state);
+        if (st.profile) void selectActiveProfile(st.profile);
+      }
+      const up = st.update;
+      if (!updateSeen && up && up.state !== 'idle') {
+        setUpdateStatus(up);
+        if (up.state === 'ready' && up.version) setShowUpdateModal(true);
+      }
+    }).catch(() => {});
     return () => {
+      disposed = true;
       off1();
       off2();
       off3();

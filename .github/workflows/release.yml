@@ -69,7 +69,11 @@ jobs:
         shell: pwsh
         run: |
           Push-Location client; go test ./... ; if ($LASTEXITCODE) { exit 1 }; Pop-Location
-          go test -vet=off ./updater ./backend ./control ./cmd/ctl ; if ($LASTEXITCODE) { exit 1 }
+          $env:CGO_ENABLED = '1' # нужен детектору гонок
+          go test -race -count=1 ./control/... ./updater/... ./service/... ./backend/... ./cmd/... ./vkweb/...
+          if ($LASTEXITCODE) { exit 1 }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-svc.test.ps1
+          if ($LASTEXITCODE) { exit 1 }
 
       # «Деплой VPS» в приложении ставит на сервер встроенные deploy.sh и
       # wdtt-server. В репозитории wdtt-server — готовый бинарник без сведений
@@ -107,10 +111,18 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           go build -ldflags "-s -w -X main.cliVersion=$v" -o build/bin/cli/wdtt.exe ./cmd/ctl
           if ($LASTEXITCODE) { exit 1 }
+          # Служба работает от SYSTEM: ни окна, ни WebView2, ни C в ней быть не должно.
+          $window = go list -deps ./cmd/svc | Select-String 'wailsapp|webview2'
+          if ($LASTEXITCODE) { exit 1 }
+          if ($window) { throw "wdtt-svc зависит от окна: $window" }
+          $env:CGO_ENABLED = '0'
+          go build -ldflags "-s -w -X wdtt-desktop/backend.appVersion=$v" -o build/bin/wdtt-svc.exe ./cmd/svc
+          if ($LASTEXITCODE) { exit 1 }
           New-Item -ItemType Directory -Force dist/app/cli | Out-Null
           Copy-Item build/bin/wdtt.exe dist/app/
+          Copy-Item build/bin/wdtt-svc.exe dist/app/
           Copy-Item build/bin/cli/wdtt.exe dist/app/cli/
-          Copy-Item scripts/install.ps1 dist/app/
+          Copy-Item scripts/install.ps1, scripts/install-svc.ps1 dist/app/
 
       # ── Подпись exe (SignPath) ──
       - name: Upload unsigned binaries
@@ -133,11 +145,27 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: dist/app
 
+      # Служба отвергает обновления, в которых хотя бы один exe не подписан.
+      # Список подписываемых файлов — .signpath/binaries.xml (копия настройки
+      # «binaries» в SignPath, меняются вместе).
+      - name: Check signatures
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          foreach ($f in Get-ChildItem dist/app -Recurse -File) {
+            $s = Get-AuthenticodeSignature $f.FullName
+            Write-Host "$($f.Name): $($s.Status) $($s.SignerCertificate.Subject)"
+            if ($s.Status -ne 'Valid') { throw "$($f.Name): подпись $($s.Status)" }
+          }
+
       - name: Package
         id: pkg
         shell: pwsh
         run: |
           $v = '${{ steps.ver.outputs.version }}'
+          foreach ($f in 'wdtt.exe', 'wdtt-svc.exe', 'cli/wdtt.exe', 'install.ps1', 'install-svc.ps1') {
+            if (-not (Test-Path "dist/app/$f")) { throw "в сборке нет $f" }
+          }
           New-Item -ItemType Directory -Force dist/out | Out-Null
           Compress-Archive -Path dist/app/* -DestinationPath dist/out/wdtt-windows-amd64.zip -Force
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
@@ -186,7 +214,7 @@ jobs:
           if (Test-Path $log) { Get-Content $log -Tail 25 }
           if ($p.ExitCode) { throw "setup /S exit $($p.ExitCode)" }
           $dir = "$env:ProgramFiles\WDTT"
-          foreach ($f in 'wdtt.exe', 'cli\wdtt.exe', 'install.ps1', 'uninstall.exe') {
+          foreach ($f in 'wdtt.exe', 'wdtt-svc.exe', 'cli\wdtt.exe', 'install.ps1', 'install-svc.ps1', 'uninstall.exe') {
             if (-not (Test-Path "$dir\$f")) { throw "нет $dir\$f" }
           }
           $task = Get-ScheduledTask -TaskName WDTT -ErrorAction Stop
@@ -196,6 +224,16 @@ jobs:
           & "$dir\cli\wdtt.exe" help | Select-Object -First 3
           $st = & "$dir\cli\wdtt.exe" status 2>&1; Write-Host "status (приложение не запущено): $st"
           (Get-Item "$dir\wdtt.exe").VersionInfo | Format-List ProductVersion, FileVersion
+          Write-Host '== служба: установка, ответ, обновление установщиком'
+          $svcVersion = & "$dir\wdtt-svc.exe" --version
+          if ($svcVersion -ne '${{ steps.ver.outputs.version }}') { throw "версия службы: $svcVersion" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$dir\install-svc.ps1"
+          if ($LASTEXITCODE) { throw 'install-svc.ps1 не установил службу' }
+          & "$dir\cli\wdtt.exe" svc status; if ($LASTEXITCODE) { throw 'служба не отвечает' }
+          $p = Start-Process $setup -ArgumentList '/S' -PassThru
+          if (-not $p.WaitForExit(300000)) { throw 'setup /S поверх службы не завершился за 5 минут' }
+          if ($p.ExitCode) { throw "setup /S поверх службы: код $($p.ExitCode)" }
+          & "$dir\cli\wdtt.exe" svc status; if ($LASTEXITCODE) { throw 'после обновления служба не отвечает' }
           Write-Host '== uninstall /S'
           $u = Start-Process "$dir\uninstall.exe" -ArgumentList '/S' -PassThru
           if (-not $u.WaitForExit(120000)) { throw 'uninstall /S не завершился за 2 минуты' }
@@ -204,6 +242,7 @@ jobs:
           while ((Get-Date) -lt $deadline -and ((Test-Path "$dir\wdtt.exe") -or (Get-ScheduledTask -TaskName WDTT -ErrorAction SilentlyContinue))) { Start-Sleep 2 }
           if (Get-ScheduledTask -TaskName WDTT -ErrorAction SilentlyContinue) { throw 'задача осталась после удаления' }
           if (Test-Path "$dir\wdtt.exe") { throw 'файлы остались после удаления' }
+          if (Get-Service WDTTService -ErrorAction SilentlyContinue) { throw 'служба осталась после удаления' }
           Write-Host 'Установка и удаление — OK'
           $global:LASTEXITCODE = 0   # status выше ожидаемо вернул ошибку
 
@@ -235,7 +274,7 @@ jobs:
           WDTT $v — сборка форка avanturist888 из исходников этого тега.
 
           **Установка:** скачайте ``wdtt-setup-windows-amd64.exe`` и запустите (один запрос прав администратора). Дальше WDTT запускается без UAC, в консоли доступна команда ``wdtt``.
-          Без установщика: ``wdtt-windows-amd64.zip`` → ``install.ps1``.
+          Без установщика: ``wdtt-windows-amd64.zip`` → ``install.ps1`` (туннель службой Windows — ``install-svc.ps1``).
 
           $signed
           Сервер для «Деплой VPS» собран из исходников SpaceNeuroX/proxy-turn-vk-android e657ce4.

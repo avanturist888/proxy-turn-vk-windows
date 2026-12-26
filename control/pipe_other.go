@@ -10,6 +10,18 @@ import (
 
 var errUnsupported = errors.New("канал управления есть только в Windows-сборке")
 
-func dial(string, time.Duration) (net.Conn, error) { return nil, errUnsupported }
+func dial(string, time.Duration) (pipeConn, error) { return nil, errUnsupported }
+
+func dialService(string, time.Duration) (pipeConn, error) { return nil, errUnsupported }
+
+// ListenOptions — параметры канала (см. pipe_windows.go).
+type ListenOptions struct {
+	Name        string
+	ServiceMode bool
+}
 
 func Listen() (net.Listener, error) { return nil, errUnsupported }
+
+func ListenWithOptions(ListenOptions) (net.Listener, error) { return nil, errUnsupported }
+
+func serviceInstalled() bool { return false }

@@ -12,9 +12,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
-	"github.com/wailsapp/wails/v2/pkg/runtime"
+	"wdtt-desktop/control"
 	"wg-turn-client/core"
 )
 
@@ -61,13 +62,31 @@ type logEntry struct{ level, msg string }
 
 const maxLogBuf = 500
 
-func newSessionLogFile(peerIP string) *os.File {
+// logNamePart — имя профиля как часть имени файла: без разделителей, «..» и
+// управляющих символов. Служба создаёт логи от SYSTEM.
+func logNamePart(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return '_'
+		}
+		return r
+	}, strings.ReplaceAll(safeFileName(s), "..", "_"))
+	if r := []rune(s); len(r) > 64 {
+		s = string(r[:64])
+	}
+	return s
+}
+
+func newSessionLogFile(profile string) *os.File {
 	dir := filepath.Join(configDir(), "logs")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil
 	}
 	ts := time.Now().Format("2006-01-02_15-04-05")
-	name := ts + "_" + peerIP + ".log"
+	name := ts + "_" + logNamePart(profile) + ".log"
+	if filepath.Dir(filepath.Join(dir, name)) != filepath.Clean(dir) {
+		return nil
+	}
 	f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		return nil
@@ -102,7 +121,7 @@ func (w *wailsLogWriter) flush() {
 	w.buf = nil
 	w.mu.Unlock()
 	for _, e := range batch {
-		runtime.EventsEmit(w.ctx, "log", e.level, e.msg)
+		ui.EventsEmit(w.ctx, "log", e.level, e.msg)
 	}
 }
 
@@ -159,11 +178,7 @@ func classifyLevel(msg string) string {
 }
 
 func configDir() string {
-	base, err := os.UserConfigDir()
-	if err != nil {
-		base = os.Getenv("HOME")
-	}
-	dir := filepath.Join(base, "wdtt")
+	dir := control.ConfigDir()
 	_ = os.MkdirAll(dir, 0755)
 	return dir
 }
@@ -175,7 +190,8 @@ func configDir() string {
 func localDeviceID() string {
 	path := filepath.Join(configDir(), "device_id")
 	if b, err := os.ReadFile(path); err == nil {
-		if id := strings.TrimSpace(string(b)); id != "" {
+		// Испорченный или подложенный ID не используем — создаём новый.
+		if id := strings.TrimSpace(string(b)); id != "" && plainTokenRe.MatchString(id) {
 			return id
 		}
 	}
@@ -262,6 +278,39 @@ func loadProfile(name string) (*ProfileData, error) {
 	return &p, nil
 }
 
+// resolveProfile — данные сервера для параметров p: разовые (профиль подписки)
+// или из profiles/. Через неё идёт каждое подключение, поэтому в службе
+// (strict) здесь проверяется всё, что прочитано с диска.
+func (o *Orchestrator) resolveProfile(p *ConnectParams) (*ProfileData, error) {
+	if o.strict {
+		if err := validateParams(p); err != nil {
+			return nil, err
+		}
+	}
+	if p.PeerAddr != "" {
+		// Runtime profile data provided (e.g. subscription profiles) — use it directly.
+		return &ProfileData{
+			PeerAddr: p.PeerAddr,
+			Password: p.Password,
+			Hashes:   p.PHashes,
+			Listen:   p.Listen,
+			TurnHost: p.TurnHost,
+			TurnPort: p.TurnPort,
+			DeviceID: p.DeviceID,
+		}, nil
+	}
+	prof, err := loadProfile(p.Profile)
+	if err != nil {
+		return nil, err
+	}
+	if o.strict {
+		if err := validateProfile(prof); err != nil {
+			return nil, fmt.Errorf("профиль %q: %w", p.Profile, err)
+		}
+	}
+	return prof, nil
+}
+
 // coreSession — обёртка над запущенным core.
 type coreSession struct {
 	c      *core.Core
@@ -324,7 +373,7 @@ type pipelineController struct {
 	stopFunc func()
 	timer    *time.Timer
 	timerGen uint64
-	// emit — отправка событий в UI (runtime.EventsEmit; в тестах — заглушка).
+	// emit — отправка событий в UI (ui.EventsEmit; в тестах — заглушка).
 	emit func(ctx context.Context, name string, data ...interface{})
 	// hint — известная причина затянувшегося текущего этапа (например,
 	// ошибка DNS); попадает в Reason, если этап упадёт по таймауту.
@@ -381,7 +430,7 @@ func newPipelineControllerForMode(stopFunc func(), vkAuthMode string) *pipelineC
 		ctx:         ctx,
 		cancel:      cancel,
 		stopFunc:    stopFunc,
-		emit:        runtime.EventsEmit,
+		emit:        ui.EventsEmit,
 		vkAuthMode:  vkAuthMode,
 		stepTimeout: defaultStepTimeout,
 		state: pipelineState{
@@ -627,7 +676,10 @@ type Orchestrator struct {
 	sess          *coreSession
 	prevLogWriter io.Writer
 	onTray        func(connected bool, rx, tx int64, workers int32)
-	pipeline      *pipelineController
+	// strict — работа от SYSTEM: сохранённые параметры и профили проверяются
+	// при каждом подключении. Окно прежнего режима работает со своими файлами.
+	strict   bool
+	pipeline *pipelineController
 
 	// Автопереподключение.
 	reconnectTimer   *time.Timer
@@ -719,6 +771,12 @@ func (o *Orchestrator) start(p ConnectParams, isReconnect bool) error {
 }
 
 func (o *Orchestrator) launch(p ConnectParams, isReconnect bool) (*coreSession, error) {
+	// До лога: его имя строится из имени профиля.
+	prof, err := o.resolveProfile(&p)
+	if err != nil {
+		return nil, err
+	}
+
 	// Перехватываем стандартный логгер → Wails события
 	if _, already := log.Writer().(*wailsLogWriter); !already {
 		o.prevLogWriter = log.Writer()
@@ -732,26 +790,6 @@ func (o *Orchestrator) launch(p ConnectParams, isReconnect bool) (*coreSession, 
 			o.releaseLog(lw)
 		}
 	}()
-
-	var prof *ProfileData
-	if p.PeerAddr != "" {
-		// Runtime profile data provided (e.g. subscription profiles) — use it directly.
-		prof = &ProfileData{
-			PeerAddr: p.PeerAddr,
-			Password: p.Password,
-			Hashes:   p.PHashes,
-			Listen:   p.Listen,
-			TurnHost: p.TurnHost,
-			TurnPort: p.TurnPort,
-			DeviceID: p.DeviceID,
-		}
-	} else {
-		var err error
-		prof, err = loadProfile(p.Profile)
-		if err != nil {
-			return nil, err
-		}
-	}
 
 	workers := p.Workers
 	if workers <= 0 {
@@ -839,8 +877,8 @@ func (o *Orchestrator) launch(p ConnectParams, isReconnect bool) (*coreSession, 
 		ObfsMode:       p.ObfsMode,
 	}
 
-	// Регистрируем WebView2-решатель капчи и получатель кредов аккаунта VK
-	core.WebViewCaptchaHandler = SolveCaptchaWebView
+	// Регистрируем решатель капчи и получатель кредов аккаунта VK
+	core.WebViewCaptchaHandler = currentAuthUI().SolveCaptcha
 	core.SetVkAccountCredsHandler(o.fetchVkAccountCreds)
 
 	c := core.New(cfg)
@@ -934,36 +972,36 @@ func (o *Orchestrator) forwardEvents(sess *coreSession) {
 	for ev := range sess.doneCh {
 		switch ev.Type {
 		case core.EventState:
-			runtime.EventsEmit(o.appCtx, "state_changed", ev.Status, "")
-			runtime.EventsEmit(o.appCtx, "log", "INFO", fmt.Sprintf("[СОСТОЯНИЕ] %s", ev.Status))
+			ui.EventsEmit(o.appCtx, "state_changed", ev.Status, "")
+			ui.EventsEmit(o.appCtx, "log", "INFO", fmt.Sprintf("[СОСТОЯНИЕ] %s", ev.Status))
 		case core.EventLog:
-			runtime.EventsEmit(o.appCtx, "log", ev.Level, ev.Msg)
+			ui.EventsEmit(o.appCtx, "log", ev.Level, ev.Msg)
 			if strings.Contains(ev.Msg, "VK_AUTH_REQUIRED|") {
 				parts := strings.SplitN(ev.Msg, "VK_AUTH_REQUIRED|", 2)
 				if len(parts) == 2 {
 					hash := strings.TrimSpace(parts[1])
-					runtime.EventsEmit(o.appCtx, "vk_auth_required", hash)
+					ui.EventsEmit(o.appCtx, "vk_auth_required", hash)
 				}
 			}
 		case core.EventError:
-			runtime.EventsEmit(o.appCtx, "error", ev.Msg)
-			runtime.EventsEmit(o.appCtx, "log", "ERROR", fmt.Sprintf("[ОШИБКА] %s", ev.Msg))
+			ui.EventsEmit(o.appCtx, "error", ev.Msg)
+			ui.EventsEmit(o.appCtx, "log", "ERROR", fmt.Sprintf("[ОШИБКА] %s", ev.Msg))
 		case core.EventEvent:
 			failed := o.handlePipelineEvent(ev)
 			if ev.Name == "wg_config" {
-				runtime.EventsEmit(o.appCtx, "log", "INFO", "[WG] Применение конфига...")
-				runtime.EventsEmit(o.appCtx, "log", "INFO", "[WG] Конфиг применён, туннель активен ✓")
-				runtime.EventsEmit(o.appCtx, "state_changed", "running", "")
+				ui.EventsEmit(o.appCtx, "log", "INFO", "[WG] Применение конфига...")
+				ui.EventsEmit(o.appCtx, "log", "INFO", "[WG] Конфиг применён, туннель активен ✓")
+				ui.EventsEmit(o.appCtx, "state_changed", "running", "")
 			}
 			if ev.Name == "captcha_required" {
-				runtime.EventsEmit(o.appCtx, "captcha_required", ev.Data)
+				ui.EventsEmit(o.appCtx, "captcha_required", ev.Data)
 			}
 			if ev.Name == "vk_auth_required" {
-				runtime.EventsEmit(o.appCtx, "vk_auth_required", ev.Data)
+				ui.EventsEmit(o.appCtx, "vk_auth_required", ev.Data)
 			}
 			if ev.Name == "fatal_auth" {
 				sess.fatal.Store(true)
-				runtime.EventsEmit(o.appCtx, "error", ev.Data)
+				ui.EventsEmit(o.appCtx, "error", ev.Data)
 			}
 			if ev.Name == "vk_fatal" && failed {
 				// Все хеши VK мёртвы на начальном подключении: переподключение
@@ -974,10 +1012,10 @@ func (o *Orchestrator) forwardEvents(sess *coreSession) {
 				sess.wasUp.Store(true)
 				sess.upAt.Store(time.Now().Unix())
 				if sess.isReconnect {
-					runtime.EventsEmit(o.appCtx, "log", "INFO", "[RECONNECT] Туннель восстановлен ✓")
+					ui.EventsEmit(o.appCtx, "log", "INFO", "[RECONNECT] Туннель восстановлен ✓")
 				}
 			}
-			runtime.EventsEmit(o.appCtx, "event", ev.Name, ev.Data)
+			ui.EventsEmit(o.appCtx, "event", ev.Name, ev.Data)
 		}
 	}
 	// Канал закрыт — core завершился. До конца снятия o.sess занят этой
@@ -985,8 +1023,8 @@ func (o *Orchestrator) forwardEvents(sess *coreSession) {
 	teardownWGFn()
 	o.releaseLog(sess.lw)
 	ts := time.Now().Format("15:04:05")
-	runtime.EventsEmit(o.appCtx, "log", "INFO", fmt.Sprintf("[%s] Сессия завершена", ts))
-	runtime.EventsEmit(o.appCtx, "log", "INFO", "[СОСТОЯНИЕ] Туннель остановлен")
+	ui.EventsEmit(o.appCtx, "log", "INFO", fmt.Sprintf("[%s] Сессия завершена", ts))
+	ui.EventsEmit(o.appCtx, "log", "INFO", "[СОСТОЯНИЕ] Туннель остановлен")
 	o.mu.Lock()
 	if o.sess == sess {
 		o.sess = nil
@@ -1000,7 +1038,7 @@ func (o *Orchestrator) forwardEvents(sess *coreSession) {
 	if o.scheduleReconnect(sess) {
 		return
 	}
-	runtime.EventsEmit(o.appCtx, "state_changed", "disconnected", "")
+	ui.EventsEmit(o.appCtx, "state_changed", "disconnected", "")
 }
 
 // scheduleReconnect решает, нужно ли поднимать сессию заново, и если да —
@@ -1039,8 +1077,8 @@ func (o *Orchestrator) scheduleReconnect(sess *coreSession) bool {
 	o.reconnectTimer = time.AfterFunc(delay, func() { o.doReconnect(params) })
 	o.mu.Unlock()
 
-	runtime.EventsEmit(o.appCtx, "log", "WARN", fmt.Sprintf("[RECONNECT] Туннель упал, переподключение через %v (попытка %d)", delay, attempt+1))
-	runtime.EventsEmit(o.appCtx, "state_changed", "reconnecting", "")
+	ui.EventsEmit(o.appCtx, "log", "WARN", fmt.Sprintf("[RECONNECT] Туннель упал, переподключение через %v (попытка %d)", delay, attempt+1))
+	ui.EventsEmit(o.appCtx, "state_changed", "reconnecting", "")
 	return true
 }
 
@@ -1057,13 +1095,13 @@ func (o *Orchestrator) doReconnect(params ConnectParams) {
 	// Режим VK-авторизации — текущая настройка, а не снимок упавшей сессии:
 	// иначе core.New вернул бы ядру прежний режим.
 	params = withCurrentVkAuthMode(params)
-	runtime.EventsEmit(o.appCtx, "log", "INFO", "[RECONNECT] Переподключение...")
+	ui.EventsEmit(o.appCtx, "log", "INFO", "[RECONNECT] Переподключение...")
 	if err := o.start(params, true); err != nil {
-		runtime.EventsEmit(o.appCtx, "log", "ERROR", fmt.Sprintf("[RECONNECT] Не удалось запустить: %v", err))
+		ui.EventsEmit(o.appCtx, "log", "ERROR", fmt.Sprintf("[RECONNECT] Не удалось запустить: %v", err))
 		// Поднять не удалось (порт занят, профиль пропал…) — планируем ещё раз.
 		fake := &coreSession{params: params, isReconnect: true}
 		if !o.scheduleReconnect(fake) {
-			runtime.EventsEmit(o.appCtx, "state_changed", "disconnected", "")
+			ui.EventsEmit(o.appCtx, "state_changed", "disconnected", "")
 		}
 	}
 }
@@ -1148,20 +1186,20 @@ func (o *Orchestrator) handlePipelineEvent(ev core.Event) bool {
 	case "wrap_auth_timeout":
 		reason := "WRAP/DTLS не подтверждён: неверный пароль, сервер недоступен или UDP режет оператор"
 		if pc.onDTLSResult(false) {
-			runtime.EventsEmit(o.appCtx, "log", "ERROR", "[СХЕМА] Ошибка DTLS: "+reason)
+			ui.EventsEmit(o.appCtx, "log", "ERROR", "[СХЕМА] Ошибка DTLS: "+reason)
 			pc.markFailed(o.appCtx, stepDTLS, false, 0, reason)
 		} else {
-			runtime.EventsEmit(o.appCtx, "log", "WARN", "[DTLS] Таймаут хендшейка воркера, повторим ("+ev.Data+")")
+			ui.EventsEmit(o.appCtx, "log", "WARN", "[DTLS] Таймаут хендшейка воркера, повторим ("+ev.Data+")")
 		}
 	case "dtls_error":
 		if pc.onDTLSResult(false) {
-			runtime.EventsEmit(o.appCtx, "log", "ERROR", "[СХЕМА] Ошибка DTLS: "+ev.Data)
+			ui.EventsEmit(o.appCtx, "log", "ERROR", "[СХЕМА] Ошибка DTLS: "+ev.Data)
 			pc.markFailed(o.appCtx, stepDTLS, false, 0, ev.Data)
 		} else {
-			runtime.EventsEmit(o.appCtx, "log", "WARN", "[DTLS] Ошибка хендшейка воркера, повторим ("+ev.Data+")")
+			ui.EventsEmit(o.appCtx, "log", "WARN", "[DTLS] Ошибка хендшейка воркера, повторим ("+ev.Data+")")
 		}
 	case "fatal_auth":
-		runtime.EventsEmit(o.appCtx, "log", "ERROR", "[СХЕМА] Ошибка авторизации: "+ev.Data)
+		ui.EventsEmit(o.appCtx, "log", "ERROR", "[СХЕМА] Ошибка авторизации: "+ev.Data)
 		pc.markFatal(o.appCtx, ev.Data)
 	}
 	return false
@@ -1181,8 +1219,8 @@ func (o *Orchestrator) Stop() bool {
 	core.StopCaptiveWatcher()
 	// Пользователь нажал «Отключить»: отменяем ожидающее переподключение.
 	if o.cancelReconnect() {
-		runtime.EventsEmit(o.appCtx, "log", "INFO", "[RECONNECT] Автопереподключение отменено")
-		runtime.EventsEmit(o.appCtx, "state_changed", "disconnected", "")
+		ui.EventsEmit(o.appCtx, "log", "INFO", "[RECONNECT] Автопереподключение отменено")
+		ui.EventsEmit(o.appCtx, "state_changed", "disconnected", "")
 	}
 	o.mu.Lock()
 	sess := o.sess
@@ -1259,7 +1297,7 @@ func (o *Orchestrator) SendCaptchaResult(token string) {
 func (o *Orchestrator) fetchVkAccountCreds(ctx context.Context, link string) (string, string, []string, error) {
 	o.beginVKAuth()
 	defer o.endVKAuth()
-	return FetchVkAccountTurnCreds(ctx, o.appCtx, link, func() {
+	return currentAuthUI().FetchTurnCreds(ctx, o.appCtx, link, func() {
 		log.Printf("[VK Auth] Требуется вход в аккаунт VK — войдите в открывшемся окне")
 	})
 }

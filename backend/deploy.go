@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -127,7 +126,7 @@ func (a *App) Deploy(p DeployParams) error {
 		p.SSHPort = "22"
 	}
 
-	emit := func(msg string) { runtime.EventsEmit(a.ctx, "deploy_log", msg) }
+	emit := func(msg string) { ui.EventsEmit(a.ctx, "deploy_log", msg) }
 
 	if len(deployScript) == 0 || len(serverBinary) == 0 {
 		emit("⚠ deploy-скрипт или бинарь не встроены (см. backend.Init)")
@@ -178,7 +177,7 @@ func (a *App) Deploy(p DeployParams) error {
 		return fmt.Errorf("deploy: %w", err)
 	}
 
-	runtime.EventsEmit(a.ctx, "deploy_done", "success")
+	ui.EventsEmit(a.ctx, "deploy_done", "success")
 	return nil
 }
 
@@ -197,7 +196,7 @@ func (a *App) Undeploy(p DeployParams) error {
 		p.SSHPort = "22"
 	}
 
-	emit := func(msg string) { runtime.EventsEmit(a.ctx, "deploy_log", msg) }
+	emit := func(msg string) { ui.EventsEmit(a.ctx, "deploy_log", msg) }
 
 	if len(deployScript) == 0 {
 		emit("⚠ deploy-скрипт не встроен")
@@ -225,7 +224,7 @@ func (a *App) Undeploy(p DeployParams) error {
 		return fmt.Errorf("undeploy: %w", err)
 	}
 
-	runtime.EventsEmit(a.ctx, "deploy_done", "removed")
+	ui.EventsEmit(a.ctx, "deploy_done", "removed")
 	return nil
 }
 

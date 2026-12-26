@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"wg-turn-client/core"
 	"wdtt-desktop/control"
@@ -92,7 +91,7 @@ func (o *Orchestrator) SelectProfile(name string) error {
 	}
 	log.Printf("[CTL] Выбран профиль %s (без подключения)", name)
 	if o.appCtx != nil {
-		runtime.EventsEmit(o.appCtx, "profile_switched", name)
+		ui.EventsEmit(o.appCtx, "profile_switched", name)
 	}
 	return nil
 }
@@ -106,15 +105,30 @@ func (o *Orchestrator) LastParams() (ConnectParams, bool) {
 		return p, true
 	}
 	o.mu.Unlock()
+	p, err := o.readLastParams()
+	return p, err == nil
+}
+
+// readLastParams читает last_connect.json. В службе (strict) недопустимые
+// параметры — то же, что их отсутствие.
+func (o *Orchestrator) readLastParams() (ConnectParams, error) {
 	b, err := os.ReadFile(lastParamsPath())
 	if err != nil {
-		return ConnectParams{}, false
+		return ConnectParams{}, err
 	}
 	var p ConnectParams
-	if json.Unmarshal(b, &p) != nil || p.Profile == "" {
-		return ConnectParams{}, false
+	if err := json.Unmarshal(b, &p); err != nil {
+		return ConnectParams{}, err
 	}
-	return p, true
+	if p.Profile == "" {
+		return ConnectParams{}, errors.New("профиль не указан")
+	}
+	if o.strict {
+		if err := validateParams(&p); err != nil {
+			return ConnectParams{}, err
+		}
+	}
+	return p, nil
 }
 
 // paramsForProfile — параметры прошлого подключения, перенаправленные на
@@ -182,10 +196,11 @@ func (o *Orchestrator) SwitchTo(name string) error {
 		name = base.Profile
 	}
 	p := switchParams(base, name)
-	if p.PeerAddr == "" {
-		if _, err := loadProfile(name); err != nil {
-			return fmt.Errorf("нет профиля %q", name)
-		}
+	// До остановки: негодный профиль не должен обрывать работающий туннель.
+	if _, err := o.resolveProfile(&p); errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("нет профиля %q", name)
+	} else if err != nil {
+		return err
 	}
 	log.Printf("[CTL] Переключение на профиль %s", name)
 	if !o.Stop() {
@@ -195,8 +210,40 @@ func (o *Orchestrator) SwitchTo(name string) error {
 		return err
 	}
 	if p.PeerAddr == "" && o.appCtx != nil {
-		runtime.EventsEmit(o.appCtx, "profile_switched", name)
+		ui.EventsEmit(o.appCtx, "profile_switched", name)
 	}
+	return nil
+}
+
+// ConnectPersistent подключается к профилю name (пусто — к последнему) и
+// повторяет попытки с нарастающей паузой, даже если не удалась первая: при
+// запуске службы сети может ещё не быть. Повторы прекращают Stop, Start и
+// отказ в авторизации.
+func (o *Orchestrator) ConnectPersistent(name string) error {
+	base, ok := o.LastParams()
+	if !ok || selectionOnly(base) {
+		return errNoLastParams
+	}
+	if name == "" {
+		name = base.Profile
+	}
+	p := switchParams(base, name)
+	p.AutoReconnect = true
+	// Файл может быть временно недоступен — тогда поможет повтор, а
+	// недопустимые данные он не исправит.
+	var unreadable *os.PathError
+	if _, err := o.resolveProfile(&p); err != nil && !errors.As(err, &unreadable) {
+		return err
+	}
+	o.mu.Lock()
+	if o.sess != nil || o.reconnectPending {
+		o.mu.Unlock()
+		return errors.New("already running")
+	}
+	o.reconnectPending = true
+	o.reconnectProfile = name
+	o.mu.Unlock()
+	go o.doReconnect(p)
 	return nil
 }
 

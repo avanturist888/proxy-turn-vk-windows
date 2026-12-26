@@ -17,7 +17,6 @@ import (
 	fhttp "github.com/bogdanfinn/fhttp"
 	tlsclient "github.com/bogdanfinn/tls-client"
 	"github.com/google/uuid"
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"wg-turn-client/core"
 )
 
@@ -32,6 +31,8 @@ type turnCredsPayload struct {
 	Pass string   `json:"p"`
 	URLs []string `json:"urls"`
 }
+
+func vkLogf(format string, args ...interface{}) { log.Printf("[VK Auth] "+format, args...) }
 
 func nameGenerator() string {
 	first := []string{"Александр", "Максим", "Дмитрий", "Иван", "Сергей", "Анна", "Елена", "Ольга", "Наталья", "Екатерина"}
@@ -184,7 +185,7 @@ func (a *App) FetchVkTurnCredentials(token, hash, deviceID string) error {
 	log.Printf("[VK Auth] Fetching TURN creds for call %s", shortHash(hash))
 	user, pass, urls, err := fetchVkTurnCreds(token, hash, deviceID)
 	if err != nil {
-		runtime.EventsEmit(a.ctx, "log", "ERROR", fmt.Sprintf("[VK Auth] %v", err))
+		ui.EventsEmit(a.ctx, "log", "ERROR", fmt.Sprintf("[VK Auth] %v", err))
 		return err
 	}
 
@@ -193,8 +194,8 @@ func (a *App) FetchVkTurnCredentials(token, hash, deviceID string) error {
 	b64 := base64.StdEncoding.EncodeToString(raw)
 	payload := fmt.Sprintf("%s|%s", hash, b64)
 
-	runtime.EventsEmit(a.ctx, "vk_turn_creds", payload)
-	runtime.EventsEmit(a.ctx, "log", "INFO", fmt.Sprintf("[VK Auth] TURN креды получены ✓ (urls=%d)", len(urls)))
+	ui.EventsEmit(a.ctx, "vk_turn_creds", payload)
+	ui.EventsEmit(a.ctx, "log", "INFO", fmt.Sprintf("[VK Auth] TURN креды получены ✓ (urls=%d)", len(urls)))
 
 	if a.orch != nil {
 		a.orch.SendTurnCreds(payload)

@@ -19,16 +19,24 @@ import (
 )
 
 func TestParseUpdateArgs(t *testing.T) {
-	checkOnly, pre, err := parseUpdateArgs(nil)
-	if err != nil || checkOnly || pre {
-		t.Fatalf("nil args: check=%v pre=%v err=%v", checkOnly, pre, err)
+	for _, c := range []struct {
+		args []string
+		want updateArgs
+	}{
+		{nil, updateArgs{}},
+		{[]string{"--check", "--prerelease"}, updateArgs{checkOnly: true, prerelease: true}},
+		{[]string{"apply"}, updateArgs{}},
+		{[]string{"apply", "--force"}, updateArgs{force: true}},
+		{[]string{"status"}, updateArgs{status: true}},
+	} {
+		if got, err := parseUpdateArgs(c.args); err != nil || got != c.want {
+			t.Errorf("%v: %+v, %v", c.args, got, err)
+		}
 	}
-	checkOnly, pre, err = parseUpdateArgs([]string{"--check", "--prerelease"})
-	if err != nil || !checkOnly || !pre {
-		t.Fatalf("both flags: check=%v pre=%v err=%v", checkOnly, pre, err)
-	}
-	if _, _, err := parseUpdateArgs([]string{"--unknown"}); err == nil {
-		t.Fatalf("expected error on unknown flag")
+	for _, bad := range [][]string{{"--unknown"}, {"--check", "apply"}} {
+		if _, err := parseUpdateArgs(bad); err == nil {
+			t.Errorf("%v: ошибки нет", bad)
+		}
 	}
 }
 

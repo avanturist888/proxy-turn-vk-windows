@@ -236,6 +236,13 @@ export default function Info() {
           </div>
           <div className="if-row">
             <span className="if-label">
+              <IconServer size={16} />
+              Режим
+            </span>
+            <span className="if-value">{tunnelStore.isService() ? 'служба Windows' : 'приложение'}</span>
+          </div>
+          <div className="if-row">
+            <span className="if-label">
               <IconClock size={16} />
               Дата сборки
             </span>

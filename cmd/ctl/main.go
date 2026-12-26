@@ -50,6 +50,12 @@ const usage = `WDTT — управление туннелем из консол�
   wdtt update [--check] [--prerelease]
                         проверить или установить обновление с GitHub Releases
                         (SHA-256 проверка; без лишнего UAC, если WDTT запущен)
+  wdtt update apply [--force]
+                        то же через службу: новая версия должна поднять туннель
+                        за 30 секунд, иначе служба вернёт прежнюю (--force —
+                        повторить версию, которая уже не прошла проверку)
+  wdtt update status    состояние обновления службы
+  wdtt svc status       работает ли служба WDTT и какой версии
   wdtt restore-dns [--backup-only]
                         вернуть DNS адаптеров, если приложение завершилось аварийно
                         и оставило 127.0.0.1 (нужны права администратора;
@@ -96,6 +102,8 @@ func main() {
 		code = cmdRestart(arg)
 	case "update", "upd":
 		code = cmdUpdate(args)
+	case "svc", "service":
+		code = cmdSvc(args)
 	case "restore-dns":
 		code = cmdRestoreDNS(args)
 	case "help", "-h", "--help", "/?":
@@ -118,8 +126,16 @@ func call(req control.Request, timeout time.Duration) (control.Response, bool) {
 func cmdStatus() int {
 	resp, up := call(control.Request{Cmd: control.CmdStatus}, 10*time.Second)
 	if !up {
+		if svcExpected() {
+			fmt.Println(serviceDownHint)
+			return 1
+		}
 		fmt.Println("Приложение WDTT не запущено (или не отвечает).")
 		fmt.Println("Запустить и подключиться:  wdtt start")
+		return 1
+	}
+	if resp.Status == nil {
+		fmt.Println("Ошибка:", resp.Error)
 		return 1
 	}
 	printStatus(resp.Status)
@@ -175,15 +191,25 @@ func human(b int64) string {
 }
 
 // cmdServers читает профили с диска — работает и без запущенного приложения.
+// Серверы службы на диске недоступны, их называет она сама.
 func cmdServers() int {
 	current := ""
+	profiles := readProfiles()
 	if resp, up := call(control.Request{Cmd: control.CmdStatus}, 5*time.Second); up && resp.Status != nil {
 		current = resp.Status.Profile
+		if viaService() {
+			profiles = resp.Status.Profiles
+			if current == "" {
+				current = serviceSelected()
+			}
+		}
+	} else if svcExpected() {
+		fmt.Println(serviceDownHint)
+		return 1
 	}
 	if current == "" {
 		current = selectedProfile() // отключено или приложение закрыто
 	}
-	profiles := readProfiles()
 	if len(profiles) == 0 {
 		fmt.Println("Серверов нет: добавьте сервер в окне приложения.")
 		return 1
@@ -254,7 +280,18 @@ func report(resp control.Response) int {
 // cmdConnect — switch / reconnect / start. Если приложение не запущено,
 // запускает его с просьбой подключиться и ждёт подключения.
 func cmdConnect(cmd, profile string) int {
-	resp, up := call(control.Request{Cmd: cmd, Profile: profile}, 90*time.Second)
+	req := control.Request{Cmd: cmd, Profile: profile}
+	var resp control.Response
+	up, starting := false, serviceStarting()
+	if !starting {
+		resp, up = call(req, 90*time.Second)
+	}
+	if !up && (starting || svcExpected()) {
+		if resp, up = connectWhenServiceUp(req); !up {
+			fmt.Println(serviceDownHint)
+			return 1
+		}
+	}
 	if !up {
 		if cmd == control.CmdReconnect {
 			profile = ""
@@ -330,6 +367,10 @@ func cmdSelect(profile string) int {
 	}
 	if !errors.Is(err, control.ErrNotRunning) {
 		fmt.Println("Приложение WDTT не ответило:", err)
+		return 1
+	}
+	if svcExpected() {
+		fmt.Println(serviceDownHint)
 		return 1
 	}
 	name, ok := resolveProfile(readProfiles(), profile)
@@ -474,6 +515,9 @@ func cmdLogs(arg string) int {
 	if v, err := strconv.Atoi(strings.TrimSpace(arg)); err == nil && v > 0 {
 		n = v
 	}
+	if viaService() {
+		return serviceLogs(n)
+	}
 	path := ""
 	if resp, up := call(control.Request{Cmd: control.CmdStatus}, 5*time.Second); up && resp.Status != nil {
 		path = resp.Status.LogFile
@@ -537,7 +581,16 @@ func waitAppExit() bool {
 }
 
 // cmdQuit просит приложение отключить туннель и закрыться и ждёт выхода.
+// Служба отключает туннель и продолжает работать.
 func cmdQuit() int {
+	if viaService() {
+		resp, err := svcCall(control.Request{Cmd: control.CmdQuit}, 40*time.Second)
+		if err != nil {
+			fmt.Println("Служба WDTT не ответила:", err)
+			return 1
+		}
+		return report(resp)
+	}
 	resp, err := appControlCall(control.Request{Cmd: control.CmdQuit}, quitCallTimeout)
 	switch {
 	case err == nil:
@@ -563,6 +616,12 @@ func cmdQuit() int {
 // cmdRestart закрывает приложение (или снимает зависшее) и запускает заново
 // с подключением.
 func cmdRestart(profile string) int {
+	if viaService() || svcExpected() { // процессом управляет служба
+		if profile != "" {
+			return cmdConnect(control.CmdSwitch, profile)
+		}
+		return cmdConnect(control.CmdReconnect, "")
+	}
 	// Ответ не важен: и при ошибке канала приложение может ещё снимать туннель,
 	// поэтому до taskkill всегда даём ему закончить.
 	_, _ = appControlCall(control.Request{Cmd: control.CmdQuit}, quitCallTimeout)
@@ -618,29 +677,49 @@ var (
 	updateGUIPIDs             = guiPIDs
 )
 
-func parseUpdateArgs(args []string) (checkOnly, prerelease bool, err error) {
-	for _, raw := range args {
-		switch strings.ToLower(strings.TrimSpace(raw)) {
-		case "--check", "-c":
-			checkOnly = true
-		case "--prerelease", "--beta", "--pre":
-			prerelease = true
+type updateArgs struct{ checkOnly, prerelease, force, status bool }
+
+func parseUpdateArgs(args []string) (o updateArgs, err error) {
+	for i, raw := range args {
+		word := strings.ToLower(strings.TrimSpace(raw))
+		switch {
+		case word == "--check" || word == "-c":
+			o.checkOnly = true
+		case word == "--prerelease" || word == "--beta" || word == "--pre":
+			o.prerelease = true
+		case word == "--force":
+			o.force = true
+		case word == "apply" && i == 0: // то же, что без слова
+		case word == "status" && i == 0:
+			o.status = true
 		default:
-			return false, false, fmt.Errorf("неизвестный параметр update: %q (поддерживаются --check, --prerelease)", raw)
+			return updateArgs{}, fmt.Errorf("неизвестный параметр update: %q (поддерживаются apply, status, --check, --prerelease, --force)", raw)
 		}
 	}
-	return checkOnly, prerelease, nil
+	return o, nil
 }
 
 // cmdUpdate проверяет или устанавливает обновление WDTT.
 // Когда приложение запущено — команда идёт через канал управления (без лишнего UAC).
 // Когда приложение не запущено — выполняется автономная проверка и замена файлов.
 func cmdUpdate(args []string) int {
-	checkOnly, prerelease, err := parseUpdateArgs(args)
+	o, err := parseUpdateArgs(args)
 	if err != nil {
 		fmt.Println(err)
 		return 2
 	}
+	if viaService() {
+		return cmdServiceUpdate(o)
+	}
+	if svcExpected() {
+		fmt.Println(serviceDownHint)
+		return 1
+	}
+	if o.status || o.force {
+		fmt.Println("Доступно только со службой WDTT (wdtt svc status).")
+		return 1
+	}
+	checkOnly, prerelease := o.checkOnly, o.prerelease
 
 	timeout := 6 * time.Minute
 	if checkOnly {

@@ -1,6 +1,6 @@
 //go:build windows
 
-package backend
+package vkweb
 
 import (
 	"context"
@@ -19,13 +19,14 @@ import (
 	"github.com/wailsapp/go-webview2/pkg/edge"
 	"golang.org/x/sys/windows"
 
+	"wdtt-desktop/backend"
 	"wg-turn-client/core"
 )
 
 // Куки сессии VK для входа через API (vk_api_join.go). Снимаются из профиля
 // WebView2 после успешного входа или получения кредов в окне VK и хранятся
 // только зашифрованными DPAPI (текущий пользователь Windows) в
-// configDir()/vk_cookies.dat. Значения кук не пишутся в лог.
+// backend.ConfigDir()/vk_cookies.dat. Значения кук не пишутся в лог.
 
 const (
 	vkCookiesFile = "vk_cookies.dat"
@@ -39,10 +40,10 @@ var vkCookiesEntropy = []byte("wdtt-vk-cookies-v1")
 // от ID установки и хеша.
 var vkAPI = newVkAPIJoiner(
 	func() (map[string]string, error) { return loadVkCookies(vkCookiesPath()) },
-	func(hash string) string { return vkStableDeviceID(localDeviceID(), hash) },
+	func(hash string) string { return vkStableDeviceID(backend.LocalDeviceID(), hash) },
 )
 
-func vkCookiesPath() string { return filepath.Join(configDir(), vkCookiesFile) }
+func vkCookiesPath() string { return filepath.Join(backend.ConfigDir(), vkCookiesFile) }
 
 // ─── DPAPI ───
 
