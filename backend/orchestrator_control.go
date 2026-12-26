@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -188,31 +189,128 @@ var errStopTimeout = errors.New("предыдущая сессия не успе
 // профилю name с параметрами прошлого подключения. name == "" — к
 // последнему профилю.
 func (o *Orchestrator) SwitchTo(name string) error {
+	p, err := o.prepareSwitch(name)
+	if err != nil {
+		return err
+	}
+	return o.switchWith(p)
+}
+
+// prepareSwitch собирает и проверяет параметры подключения к профилю name — до
+// остановки: негодный профиль не должен обрывать работающий туннель.
+func (o *Orchestrator) prepareSwitch(name string) (ConnectParams, error) {
 	base, ok := o.LastParams()
 	if !ok || selectionOnly(base) {
-		return errNoLastParams
+		return ConnectParams{}, errNoLastParams
 	}
 	if name == "" {
 		name = base.Profile
 	}
 	p := switchParams(base, name)
-	// До остановки: негодный профиль не должен обрывать работающий туннель.
 	if _, err := o.resolveProfile(&p); errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("нет профиля %q", name)
+		return p, fmt.Errorf("нет профиля %q", name)
 	} else if err != nil {
-		return err
+		return p, err
 	}
-	log.Printf("[CTL] Переключение на профиль %s", name)
+	return p, nil
+}
+
+func (o *Orchestrator) switchWith(p ConnectParams) error {
+	log.Printf("[CTL] Переключение на профиль %s", p.Profile)
 	if !o.Stop() {
 		return errStopTimeout
 	}
 	if err := o.Start(p); err != nil {
 		return err
 	}
+	o.announceProfile(p)
+	return nil
+}
+
+// announceProfile сообщает окну о выбранном профиле (профили подписок оно
+// ведёт само).
+func (o *Orchestrator) announceProfile(p ConnectParams) {
 	if p.PeerAddr == "" && o.appCtx != nil {
-		ui.EventsEmit(o.appCtx, "profile_switched", name)
+		ui.EventsEmit(o.appCtx, "profile_switched", p.Profile)
+	}
+}
+
+// activate подключается к серверу p вместо текущего и ждёт, пока поднимется
+// адаптер. Одна попытка: повторы и выбор сервера — дело вызывающего.
+func (o *Orchestrator) activate(ctx context.Context, p ConnectParams) error {
+	if !o.stopCurrent() {
+		return errStopTimeout
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.AutoReconnect = false
+	if err := o.start(p, false); err != nil {
+		return err
+	}
+	o.mu.Lock()
+	sess, pc := o.sess, o.pipeline
+	o.mu.Unlock()
+	if sess == nil {
+		return errors.New("подключение сразу завершилось")
+	}
+	t := time.NewTicker(50 * time.Millisecond)
+	defer t.Stop()
+	for !sess.wasUp.Load() {
+		select {
+		case <-t.C:
+		case <-sess.done:
+			if reason := pc.failure(); reason != "" {
+				return errors.New(reason)
+			}
+			return errors.New("подключение завершилось до подъёма туннеля")
+		case <-ctx.Done():
+			o.stopSession(sess, true)
+			return ctx.Err()
+		}
 	}
 	return nil
+}
+
+// failure — чем закончилась схема подключения; пусто — ошибки не было.
+func (pc *pipelineController) failure() string {
+	if pc == nil {
+		return ""
+	}
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if pc.state.Failed == nil {
+		return ""
+	}
+	if pc.state.Reason != "" {
+		return pc.state.Reason
+	}
+	return "сбой на этапе " + *pc.state.Failed
+}
+
+// awaitingUser — перед пользователем открыто окно входа VK или ручной капчи.
+// Молчание VK сюда не относится: на него срок подключения и рассчитан.
+func (o *Orchestrator) awaitingUser() bool { return o.userWaits.Load() > 0 }
+
+// received — сколько байт приняла текущая сессия.
+func (o *Orchestrator) received() int64 {
+	o.mu.Lock()
+	sess := o.sess
+	o.mu.Unlock()
+	if sess == nil || sess.c == nil {
+		return 0
+	}
+	return sess.c.Stats().TotalBytesDown
+}
+
+// pingEntry проверяет сервер p, не поднимая туннель.
+func (o *Orchestrator) pingEntry(ctx context.Context, p ConnectParams) error {
+	prof, err := o.resolveProfile(&p)
+	if err != nil {
+		return err
+	}
+	_, err = core.PingEntry(ctx, o.coreConfig(&p, prof))
+	return err
 }
 
 // ConnectPersistent подключается к профилю name (пусто — к последнему) и
@@ -281,4 +379,21 @@ func (o *Orchestrator) Status() control.Status {
 		}
 	}
 	return st
+}
+
+// replaceSavedHashes меняет ссылки VK в параметрах прошлого подключения: они
+// важнее ссылок профиля и иначе остались бы прежними.
+func (o *Orchestrator) replaceSavedHashes(hashes []string) error {
+	p, ok := o.LastParams()
+	if !ok || len(p.Hashes) == 0 {
+		return nil
+	}
+	p.Hashes = append([]string(nil), hashes...)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := writeLastParams(p); err != nil {
+		return err
+	}
+	o.lastParams, o.hasLastParams = p, true
+	return nil
 }

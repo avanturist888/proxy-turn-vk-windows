@@ -190,7 +190,7 @@ func findProfile(profiles []control.ProfileInfo, name string) (string, bool) {
 func (a *App) handleControl(req control.Request) control.Response {
 	profiles := a.profileInfos()
 	status := func() *control.Status {
-		st := a.orch.Status()
+		st := a.tunnel().Status()
 		st.Profiles = profiles
 		return &st
 	}
@@ -205,7 +205,7 @@ func (a *App) handleControl(req control.Request) control.Response {
 		if err := a.ensureDNSLock(5 * time.Second); err != nil {
 			return fail(err.Error())
 		}
-		cur := a.orch.Status().Profile
+		cur := a.tunnel().Status().Profile
 		if cur == "" {
 			if p, has := a.orch.LastParams(); has {
 				cur = p.Profile
@@ -228,11 +228,11 @@ func (a *App) handleControl(req control.Request) control.Response {
 			}
 			target = name
 		}
-		if req.Cmd == control.CmdStart && a.orch.IsRunning() && (target == "" || target == cur) {
+		if req.Cmd == control.CmdStart && a.tunnel().IsRunning() && (target == "" || target == cur) {
 			return ok("уже подключено или подключается")
 		}
 		ui.EventsEmit(a.ctx, "log", "INFO", "[CTL] Команда из консоли: "+req.Cmd+" "+target)
-		if err := a.orch.SwitchTo(target); err != nil {
+		if err := a.tunnel().SwitchTo(target); err != nil {
 			if err == errNoLastParams && req.Cmd == control.CmdStart {
 				ui.EventsEmit(a.ctx, "tray_request_connect", target)
 				return ok("подключаю из окна (параметров прошлого подключения ещё нет)")
@@ -249,13 +249,16 @@ func (a *App) handleControl(req control.Request) control.Response {
 		if !found {
 			return fail("нет сервера «" + req.Profile + "» — список: wdtt servers")
 		}
+		if a.tunnel().IsRunning() {
+			return fail(errSelectWhileRunning.Error())
+		}
 		if err := a.orch.SelectProfile(name); err != nil {
 			return fail(err.Error())
 		}
 		return ok("выбран сервер " + displayName(profiles, name))
 
 	case control.CmdStop:
-		if !a.orch.Stop() {
+		if !a.tunnel().Stop() {
 			return fail("таймаут остановки туннеля — завершение ещё продолжается")
 		}
 		return ok("туннель отключён")
@@ -271,7 +274,7 @@ func (a *App) handleControl(req control.Request) control.Response {
 		if err := a.ensureDNSLock(0); err != nil {
 			return fail(err.Error())
 		}
-		if a.orch.IsRunning() {
+		if a.tunnel().IsRunning() {
 			return fail("туннель активен — DNS вернётся при отключении; сначала: wdtt stop")
 		}
 		restored, err := restoreStaleDNS()

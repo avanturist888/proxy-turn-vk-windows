@@ -42,7 +42,7 @@ func testHost(t *testing.T) *ServiceHost {
 		core.SetVkAuthMode(mode)
 		core.SetObfsMode(obfs)
 		core.SetAccountWorkersPerHash(per)
-		core.SetTeamsCacheFile("")
+		core.SetTokenDir("")
 	})
 	l, err := service.ResolveLayout(filepath.Join(t.TempDir(), "data"))
 	if err != nil {
@@ -116,7 +116,7 @@ func TestServiceResponsesCarryNoSecrets(t *testing.T) {
 	} {
 		b := string(params(t, h.Handle(req)))
 		for _, secret := range []string{testPassword, testVKHash, "GlobalHash_987654"} {
-			if strings.Contains(b, secret) && req.Cmd != control.CmdSelect {
+			if strings.Contains(b, secret) {
 				t.Errorf("%s раскрывает секрет: %s", req.Cmd, b)
 			}
 		}

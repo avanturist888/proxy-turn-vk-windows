@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -69,6 +70,29 @@ func acquireVkWebView(ctx context.Context) error {
 
 func releaseVkWebView() { <-vkWebViewLock }
 
+// vkWindowPoll — как часто ожидающий очереди проверяет, видно ли занявшее её окно.
+const vkWindowPoll = 200 * time.Millisecond
+
+// acquireVkWebViewForCreds — acquireVkWebView для запроса кредов. Если очередь
+// держит видимое окно (пользователь как раз входит в VK), запрос тоже ждёт
+// пользователя — об этом сообщает onInteractive.
+func acquireVkWebViewForCreds(ctx context.Context, onInteractive func()) error {
+	t := time.NewTicker(vkWindowPoll)
+	defer t.Stop()
+	for {
+		select {
+		case vkWebViewLock <- struct{}{}:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+			if s := vkActiveSession.Load(); s != nil && s.visible.Load() {
+				onInteractive()
+			}
+		}
+	}
+}
+
 func vkLogf(format string, args ...interface{}) {
 	msg := fmt.Sprintf("[VK Auth] "+format, args...)
 	log.Printf("%s", msg)
@@ -93,6 +117,10 @@ func FetchVkAccountTurnCreds(ctx context.Context, appCtx context.Context, hash s
 	if hash == "" {
 		return "", "", nil, fmt.Errorf("empty VK call hash")
 	}
+	if onInteractive == nil {
+		onInteractive = func() {}
+	}
+	onInteractive = sync.OnceFunc(onInteractive)
 	vkAuth.setAppCtx(appCtx)
 	if err := ctx.Err(); err != nil {
 		return "", "", nil, err
@@ -113,9 +141,12 @@ func FetchVkAccountTurnCreds(ctx context.Context, appCtx context.Context, hash s
 		vkLogf("Звонок недоступен (ссылка %s): %v", backend.ShortHash(hash), apiErr)
 		return "", "", nil, apiErr
 	}
+	if !core.InteractionAllowed(ctx) {
+		return "", "", nil, fmt.Errorf("%w: %v", core.ErrInteractionRequired, apiErr)
+	}
 	vkLogf("Вход через API не удался (%v) — открываю окно VK", apiErr)
 
-	if err := acquireVkWebView(ctx); err != nil {
+	if err := acquireVkWebViewForCreds(ctx, onInteractive); err != nil {
 		return "", "", nil, err
 	}
 	defer releaseVkWebView()
@@ -160,6 +191,7 @@ type vkWebSession struct {
 	hwnd           win.HWND
 	ctrl           atomic.Pointer[edge.ICoreWebView2Controller]
 	closeRequested atomic.Bool // WM_CLOSE: пользователь закрыл окно или CancelVkOAuth
+	visible        atomic.Bool // окно показано пользователю
 	sizedOnce      bool
 
 	navs        chan string           // адреса из NavigationStarting
@@ -398,6 +430,7 @@ func (s *vkWebSession) run(ctx context.Context) (turnCredsPayload, error) {
 					// Вход выполнен — прячем окно и возвращаемся к звонку.
 					// Если звонок ждёт нажатия, окно покажется снова по vkSilentGrace.
 					vkLogf("Вход в VK выполнен, открываю звонок")
+					s.visible.Store(false)
 					win.ShowWindow(s.hwnd, win.SW_HIDE)
 					if err := webview.Navigate(s.startURL); err != nil {
 						return none, fmt.Errorf("Navigate: %w", err)
@@ -535,6 +568,7 @@ func (s *vkWebSession) pump(ctx context.Context) error {
 }
 
 func (s *vkWebSession) show() {
+	s.visible.Store(true)
 	if !s.sizedOnce {
 		resizeAndCenterWindow(s.hwnd, vkWindowWidth, vkWindowHeight)
 		s.sizedOnce = true
@@ -576,8 +610,7 @@ func parseTurnMessage(message string) (turnCredsPayload, bool) {
 func parseCallErrorMessage(message string) (*core.CallUnavailableError, bool) {
 	var pd struct {
 		CallError *struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
+			Code int `json:"code"`
 		} `json:"callerror"`
 	}
 	if err := json.Unmarshal([]byte(message), &pd); err != nil || pd.CallError == nil {
@@ -586,7 +619,7 @@ func parseCallErrorMessage(message string) (*core.CallUnavailableError, bool) {
 	if !isDeadCallCode(pd.CallError.Code) {
 		return nil, false
 	}
-	return &core.CallUnavailableError{Code: pd.CallError.Code, Message: pd.CallError.Msg}, true
+	return &core.CallUnavailableError{Code: pd.CallError.Code}, true
 }
 
 // isDeadCallCode — коды VK «звонок не найден / завершён»: 951, 954 и 9xxx,

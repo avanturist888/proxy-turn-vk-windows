@@ -127,7 +127,7 @@ func TestTeamsAndObfsModePersistedAndPropagated(t *testing.T) {
 	t.Cleanup(func() {
 		core.SetVkAuthMode(prevMode)
 		core.SetObfsMode(prevObfs)
-		core.SetTeamsCacheFile("")
+		core.SetTokenDir("")
 	})
 
 	app := &App{store: NewStore()}

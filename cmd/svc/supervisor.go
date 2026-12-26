@@ -193,16 +193,7 @@ func workerHealthy(_ context.Context, p updater.Process, needTunnel bool) error 
 	return nil
 }
 
-// probeURLs отвечают 204 из-за границы: поднятый туннель может не пропускать
-// трафик дальше первого сервера, а проверка сертификата не даёт ответить
-// порталу или провайдеру.
-var probeURLs = []string{
-	"https://www.gstatic.com/generate_204",
-	"https://cp.cloudflare.com/generate_204",
-	"https://www.google.com/generate_204",
-}
-
-func exitProbe(ctx context.Context) error { return probeAny(ctx, probeURLs) }
+func exitProbe(ctx context.Context) error { return probeAny(ctx, backend.ExitProbeURLs) }
 
 func probeAny(ctx context.Context, urls []string) error {
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)

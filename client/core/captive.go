@@ -451,6 +451,13 @@ func currentCaptiveWatcher() *captiveWatcher {
 	return activeCaptive
 }
 
+// behindPortal reports whether the network is held by an authorization page.
+func (cw *captiveWatcher) behindPortal() bool {
+	cw.mu.Lock()
+	defer cw.mu.Unlock()
+	return cw.active
+}
+
 func (cw *captiveWatcher) stoppedLocked() bool {
 	select {
 	case <-cw.stopCh:

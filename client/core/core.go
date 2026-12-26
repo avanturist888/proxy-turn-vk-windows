@@ -1,7 +1,11 @@
+// Package core — туннель под Windows: общее ядро wdttcore/transport плюс всё,
+// чем система отличается от других платформ, — адаптер Wintun, маршруты,
+// DNS, порталы гостевых сетей.
 package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -9,34 +13,63 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"wg-turn-client/wdttcore/transport"
+)
+
+const (
+	// dtlsHandshakeTimeout — сколько ждать рукопожатия через один relay.
+	dtlsHandshakeTimeout = 8 * time.Second
+	defaultWGInterface   = "WDTT"
 )
 
 // Config — все параметры запуска (соответствует старым флагам main()).
 type Config struct {
-	PeerAddr    string   // -peer
-	Password    string   // -password (WRAP key derives from this)
-	Hashes      []string // -vk (уже распарсенные ParseHashes)
-	Listen      string   // -listen, default "127.0.0.1:9000"
-	TurnHost    string   // -turn
-	TurnPort    string   // -port
+	PeerAddr              string   // -peer
+	Password              string   // -password (WRAP key derives from this)
+	Hashes                []string // -vk (уже распарсенные ParseHashes)
+	Listen                string   // -listen, default "127.0.0.1:9000"
+	TurnHost              string   // -turn
+	TurnPort              string   // -port
 	DeviceID              string   // -device-id
 	Workers               int      // -n
 	AccountWorkersPerHash int      // потоков на ссылку в режиме аккаунта (0 = текущая настройка, по умолчанию 8, макс 10)
 	CaptchaMode           string   // -captcha-mode: auto/wv/rjs
-	VkAuthMode  string   // -vk-auth: teams/anonymous/account
-	Fingerprint string   // -fingerprint: chrome/safari/...
-	ClientIDs   string   // -client-ids
-	WGInterface string   // -wg-interface, default "WDTT"
-	AutoWG      bool     // -windows-wg
-	DNSUpstream []string // -dns (если пусто — дефолт 8.8.8.8,1.1.1.1)
-	NoDNSProxy  bool     // -no-dns-proxy
-	WGConfigMTU int      // MTU для патча конфига (0 = default 1280)
-	ObfsMode    string   // "unified", "audio", or "video" RTP masking
+	VkAuthMode            string   // -vk-auth: teams/anonymous/account
+	Fingerprint           string   // -fingerprint: chrome/safari/...
+	ClientIDs             string   // -client-ids
+	WGInterface           string   // -wg-interface, default "WDTT"
+	AutoWG                bool     // -windows-wg
+	DNSUpstream           []string // -dns (если пусто — дефолт 8.8.8.8,1.1.1.1)
+	NoDNSProxy            bool     // -no-dns-proxy
+	WGConfigMTU           int      // MTU для патча конфига (0 = default 1280)
+	ObfsMode              string   // "unified", "audio", or "video" RTP masking
 
 	// ExcludeDomains — список паттернов доменов для исключения из туннеля.
 	// Поддерживает wildcards (*.example.com). Гибридный режим: DNS-прокси
 	// резолвит исключённые домены через оригинальный DNS + добавляет /32 маршруты.
 	ExcludeDomains []string
+}
+
+// clientConfig — часть параметров, нужная общему ядру.
+func (c Config) clientConfig() transport.ClientConfig {
+	perHash := c.AccountWorkersPerHash
+	if perHash <= 0 {
+		perHash = GetAccountWorkersPerHash()
+	}
+	return transport.ClientConfig{
+		Peer:                  c.PeerAddr,
+		Password:              c.Password,
+		DeviceID:              c.DeviceID,
+		Hashes:                c.Hashes,
+		VkAuthMode:            c.VkAuthMode,
+		Workers:               c.Workers,
+		AccountWorkersPerHash: perHash,
+		ObfsMode:              c.ObfsMode,
+		TurnHost:              c.TurnHost,
+		TurnPort:              c.TurnPort,
+		DTLSHandshakeTimeout:  dtlsHandshakeTimeout,
+	}
 }
 
 // EventType — тип события от ядра.
@@ -59,86 +92,46 @@ type Event struct {
 	Data   string // для event
 }
 
-// Core — runtime controller ядра. Потокобезопасен, можно Start/Stop несколько раз
-// (повторный Start после Stop создаёт новое ядро — нужна пересоздать через New).
+// Core — одно подключение: после Stop для нового создаётся новый Core.
 type Core struct {
 	cfg    Config
-	ctx    context.Context
 	cancel context.CancelFunc
+	client atomic.Pointer[transport.Client]
+	events chan Event
 
-	pauseFlag int32
-	events    chan Event
-	stats     *Stats
-
-	turnIPsMu sync.Mutex
-	turnIPs   []string
-
-	// Кэш последнего WG-конфига: если тот же профиль перезапускается
-	// в течение wgConfigCacheTTL, конфиг берётся из памяти, минуя DTLS exchange.
-	wgCacheMu   sync.Mutex
-	wgCacheConf string
-	wgCacheAt   time.Time
-	wgCacheKey  string
-
-	// eventsMu защищает закрытие c.events: emit() после close() = паника
-	// "send on closed channel". Раньше это могло случиться, когда ядро
-	// завершалось само (все воркеры вышли), а какая-нибудь горутина
-	// (VK creds / WebView / TURN payload) ещё дёргала глобальный эмиттер.
+	// eventsMu защищает закрытие events: emit() после close() = паника
+	// "send on closed channel", а сообщать о событиях могут и горутины,
+	// пережившие ядро (окно VK, captive-вотчер).
 	eventsMu     sync.RWMutex
 	eventsClosed bool
 
 	once sync.Once
 }
 
-const wgConfigCacheTTL = 60 * time.Second
+// activeClient — подключение, которому route guard сообщает о смене сети.
+var activeClient atomic.Pointer[transport.Client]
 
-// wgCacheKeyOf — уникальный ключ профиля для кэша.
-func (c *Core) wgCacheKeyOf() string {
-	return c.cfg.PeerAddr + "|" + c.cfg.Password
-}
-
-// wgCacheGet — отдаёт кэшированный конфиг, если он свежий для текущего ключа.
-func (c *Core) wgCacheGet() (string, bool) {
-	c.wgCacheMu.Lock()
-	defer c.wgCacheMu.Unlock()
-	if c.wgCacheConf == "" || c.wgCacheKey != c.wgCacheKeyOf() {
-		return "", false
+func (c Config) withDefaults() Config {
+	if c.Listen == "" {
+		c.Listen = "127.0.0.1:9000"
 	}
-	if time.Since(c.wgCacheAt) > wgConfigCacheTTL {
-		return "", false
+	if c.DeviceID == "" {
+		c.DeviceID = "unknown"
 	}
-	return c.wgCacheConf, true
-}
-
-// wgCachePut — сохраняет конфиг в кэш.
-func (c *Core) wgCachePut(conf string) {
-	c.wgCacheMu.Lock()
-	defer c.wgCacheMu.Unlock()
-	c.wgCacheConf = conf
-	c.wgCacheAt = time.Now()
-	c.wgCacheKey = c.wgCacheKeyOf()
+	if c.WGInterface == "" {
+		c.WGInterface = defaultWGInterface
+	}
+	if c.Workers <= 0 {
+		c.Workers = 24
+	}
+	c.ObfsMode = NormalizeObfsMode(c.ObfsMode)
+	return c
 }
 
 // New создаёт Core. После Start() можно дёргать Pause/Resume/SolveCaptcha.
 func New(cfg Config) *Core {
-	if cfg.Listen == "" {
-		cfg.Listen = "127.0.0.1:9000"
-	}
-	if cfg.DeviceID == "" {
-		cfg.DeviceID = "unknown"
-	}
-	if cfg.WGInterface == "" {
-		cfg.WGInterface = "WDTT"
-	}
-	if cfg.Workers <= 0 {
-		cfg.Workers = 24
-	}
-	cfg.ObfsMode = NormalizeObfsMode(cfg.ObfsMode)
-	c := &Core{
-		cfg:    cfg,
-		events: make(chan Event, 256),
-	}
-	setCaptchaMode(cfg.CaptchaMode)
+	cfg = cfg.withDefaults()
+	transport.SetCaptchaMode(cfg.CaptchaMode)
 	if strings.TrimSpace(cfg.VkAuthMode) != "" {
 		SetVkAuthMode(cfg.VkAuthMode)
 	}
@@ -146,306 +139,138 @@ func New(cfg Config) *Core {
 		SetActiveFingerprint(cfg.Fingerprint)
 	}
 	if cfg.ClientIDs != "" {
-		SetActiveClientIds(cfg.ClientIDs)
+		transport.SetActiveClientIds(cfg.ClientIDs)
 	}
-	return c
+	return &Core{cfg: cfg, events: make(chan Event, 256)}
 }
 
 // Start запускает ядро. Возвращает канал событий (закрывается при завершении).
 // ctx используется как родительский — если он отменится, ядро тоже остановится.
 func (c *Core) Start(ctx context.Context) (<-chan Event, error) {
 	if c.cfg.PeerAddr == "" {
-		return nil, fmt.Errorf("PeerAddr is required")
+		return nil, errors.New("PeerAddr is required")
 	}
-	sessionMode := GetVkAuthMode()
-	if strings.TrimSpace(c.cfg.VkAuthMode) != "" {
-		sessionMode = normalizeVkAuthMode(c.cfg.VkAuthMode)
-	}
-	hashes := dedupeHashes(c.cfg.Hashes)
-	if sessionMode == vkAuthModeTeams {
-		hashes = []string{teamsLinkPlaceholder}
-		EnableTeamsUseTracking()
-	} else if len(hashes) == 0 {
-		return nil, fmt.Errorf("Hashes are required")
-	}
-	if c.cfg.Password == "" {
-		return nil, fmt.Errorf("Password is required")
-	}
-
 	setupGlobalResolver()
 
-	c.ctx, c.cancel = context.WithCancel(ctx)
-	ctx = c.ctx
-
-	// Регистрируем глобальный эмиттер для captcha_required и т.п.
+	ctx, c.cancel = context.WithCancel(ctx)
+	cc := c.cfg.clientConfig()
+	cc.OnConfig = func(conf transport.TunnelConfig) { c.applyConfig(ctx, conf) }
+	client, err := transport.NewClient(ctx, cc)
+	if err != nil {
+		c.cancel()
+		return nil, err
+	}
+	conn, err := listenLocal(c.cfg.Listen)
+	if err != nil {
+		c.cancel()
+		return nil, err
+	}
+	c.client.Store(client)
 	SetEmitEvent(c.emit)
+	c.logConfig(conn.LocalAddr())
 
-	peer, err := net.ResolveUDPAddr("udp", c.cfg.PeerAddr)
-	if err != nil {
-		c.cancel()
-		return nil, fmt.Errorf("resolve peer: %w", err)
-	}
-
-	wrapKey, err := deriveWrapKey(c.cfg.Password)
-	if err != nil {
-		c.cancel()
-		return nil, fmt.Errorf("derive wrap key: %w", err)
-	}
-
-	const maxWorkers = 108
-	account := sessionMode == "account"
-	perHash := c.cfg.AccountWorkersPerHash
-	if perHash <= 0 {
-		perHash = GetAccountWorkersPerHash()
-	}
-	n, groupSize := workerPlan(c.cfg.Workers, maxWorkers, perHash, len(hashes), account)
-	if account {
-		log.Printf("[CORE] Аккаунт VK: до %d потоков на ссылку × %d ссылок (запрошено %d, запущу %d)",
-			groupSize, len(hashes), c.cfg.Workers, n)
-	}
-
-	var accountQuota *accountHashQuota
-	if account {
-		accountQuota = newAccountHashQuota(groupSize)
-	}
-
-	tp := &TurnParams{
-		Host:         c.cfg.TurnHost,
-		Port:         c.cfg.TurnPort,
-		Hashes:       hashes,
-		WrapKey:      wrapKey,
-		ObfsMode:     c.cfg.ObfsMode,
-		VkAuthMode:   sessionMode,
-		accountQuota: accountQuota,
-		cfgCoord:     &configCoordinator{},
-		pongSeen:     new(atomic.Bool),
-	}
-
-	// Слушаем с retry (5 попыток по 1с) на случай если старый процесс
-	// ещё не отпустил порт. Без этого периодически падаем на старте.
-	var localConn net.PacketConn
-	actualListenAddr := c.cfg.Listen
-	for i := 0; i < 5; i++ {
-		localConn, err = net.ListenPacket("udp", actualListenAddr)
-		if err == nil {
-			break
-		}
-		log.Printf("[CORE] Порт %s занят, жду... (%d/5)", actualListenAddr, i+1)
-		time.Sleep(1 * time.Second)
-	}
-	if err != nil {
-		// Fallback: динамический порт
-		actualListenAddr = "127.0.0.1:0"
-		localConn, err = net.ListenPacket("udp", actualListenAddr)
-		if err != nil {
-			c.cancel()
-			return nil, fmt.Errorf("listen fallback: %w", err)
-		}
-	}
-	if uc, ok := localConn.(*net.UDPConn); ok {
-		_ = uc.SetReadBuffer(socketBufSize)
-		_ = uc.SetWriteBuffer(socketBufSize)
-	}
-	stopLocalConn := context.AfterFunc(ctx, func() { _ = localConn.Close() })
-	defer stopLocalConn()
-
-	_, localPort, _ := net.SplitHostPort(localConn.LocalAddr().String())
-	if localPort == "" {
-		localPort = "9000"
-	}
-	if actualListenAddr != c.cfg.Listen {
-		log.Printf("[CORE] Fallback на динамический порт: %s (запрошено %s)", localConn.LocalAddr().String(), c.cfg.Listen)
-	}
-
-	numGroups := (n + groupSize - 1) / groupSize
-
-	wrapStatus := "OFF"
-	if len(wrapKey) == wrapKeyLen {
-		wrapStatus = "ON (password HKDF + RTP AEAD)"
-	}
-	activeMode := getCaptchaMode()
-	captchaStatus := "AUTO: Go v2 x2 -> WBV Auto x2 -> Go v2 x1 -> Manual WBV"
-	switch activeMode {
-	case "wv":
-		captchaStatus = "WBV selected in Android"
-	case "rjs":
-		captchaStatus = "RJS Go v2 with WBV Auto fallback"
-	}
-
-	log.Println("[CORE] ═══════════════════════════════════════")
-	log.Printf("[CORE] VK Creds: %s", GetActiveClientIdsString())
-	log.Printf("[CORE] TLS: %s fingerprint", GetActiveFingerprint())
-	log.Printf("[CORE] Воркеров: %d (групп: %d, по %d)", n, numGroups, groupSize)
-	log.Printf("[CORE] Хешей: %d", len(hashes))
-	log.Printf("[CORE] Слушаю: %s | Пир: %s", c.cfg.Listen, c.cfg.PeerAddr)
-	log.Printf("[CORE] Протокол: UDP")
-	log.Printf("[CORE] WRAP: %s", wrapStatus)
-	if len(wrapKey) == wrapKeyLen {
-		c.emit(Event{Type: EventEvent, Name: "wrap_ready", Data: ""})
-	}
-	log.Printf("[CORE] Device ID: %s", c.cfg.DeviceID)
-	log.Printf("[CORE] Captcha: %s", captchaStatus)
-	log.Printf("[CORE] VK Auth: %s", sessionMode)
-	obfsLabel := map[string]string{
-		"unified": "unified (PT=111/96)",
-		"video":   "video (PT=96)",
-		"audio":   "audio (PT=111)",
-	}[c.cfg.ObfsMode]
-	if obfsLabel == "" {
-		obfsLabel = c.cfg.ObfsMode
-	}
-	log.Printf("[CORE] Obfs: %s", obfsLabel)
-	if c.cfg.AutoWG {
-		log.Printf("[CORE] Windows WG: ON (iface=%s)", c.cfg.WGInterface)
-		if !c.cfg.NoDNSProxy {
-			dns := c.cfg.DNSUpstream
-			if len(dns) == 0 {
-				dns = []string{"8.8.8.8", "1.1.1.1"}
-			}
-			log.Printf("[CORE] DNS-прокси: ON → %v", dns)
-		} else {
-			log.Printf("[CORE] DNS-прокси: OFF (системный DNS)")
-		}
-	}
-	log.Println("[CORE] ═══════════════════════════════════════")
-
+	c.emit(Event{Type: EventEvent, Name: "wrap_ready"})
 	c.emit(Event{Type: EventState, Status: "starting"})
-	c.emit(Event{Type: EventEvent, Name: "pipeline_start", Data: ""})
+	c.emit(Event{Type: EventEvent, Name: "pipeline_start"})
 
-	stats := NewStats()
-	c.stats = stats
 	if c.cfg.AutoWG {
 		// Вотчер живёт на уровне приложения, а не этой WG-сессии:
 		// он продолжает работать до получения конфига и между reconnect'ами.
-		startCaptiveWatch(c.cfg.WGInterface, func() bool {
-			return atomic.LoadInt32(&stats.ActiveConnections) > 0
-		})
+		startCaptiveWatch(c.cfg.WGInterface, func() bool { return client.Stats().ActiveConnections > 0 })
 	}
+	activeClient.Store(client)
 
-	shutdownCh := make(chan struct{})
-	go func() {
-		<-ctx.Done()
-		close(shutdownCh)
-	}()
-	go stats.RunLoop(shutdownCh)
-
-	disp := NewDispatcher(ctx, localConn, stats)
-
-	configCh := make(chan string, 1)
-	configDone := make(chan struct{})
-
-	customDNS := c.cfg.DNSUpstream
-	if !c.cfg.NoDNSProxy && len(customDNS) == 0 {
-		customDNS = []string{"8.8.8.8", "1.1.1.1"}
-	}
-
-	go func() {
-		defer close(configDone)
-		defer TeardownWindowsWireGuard()
-		applyConfig := func(rawConf string, fromCache bool) {
-			finalConf := patchWGConfig(rawConf, c.cfg.WGConfigMTU)
-			redactedConf := redactWGConfig(finalConf)
-			log.Println("╔══════════════ WireGuard Конфиг ══════════════╗")
-			for _, line := range strings.Split(redactedConf, "\n") {
-				log.Printf("║ %-44s ║", line)
-			}
-			log.Println("╚══════════════════════════════════════════════╝")
-			c.emit(Event{Type: EventEvent, Name: "wg_config", Data: redactedConf})
-
-			if c.cfg.AutoWG {
-				if err := SetupWindowsWireGuard(finalConf, c.cfg.WGInterface, customDNS, c.cfg.ExcludeDomains); err != nil {
-					log.Printf("[CORE] WG setup error: %v", err)
-					c.emit(Event{Type: EventError, Msg: err.Error()})
-					return
-				}
-				if c.cfg.NoDNSProxy {
-					log.Printf("[CORE] WG %s поднят (DNS-прокси OFF)", c.cfg.WGInterface)
-				} else {
-					log.Printf("[CORE] WG %s поднят (DNS-прокси ON → %v)", c.cfg.WGInterface, customDNS)
-				}
-				c.emit(Event{Type: EventEvent, Name: "wg_up", Data: c.cfg.WGInterface})
-				c.emit(Event{Type: EventState, Status: "connected"})
-			}
-		}
-
-		// Сначала пробуем кэш — если конфиг свежий, туннель поднимается мгновенно.
-		if cached, ok := c.wgCacheGet(); ok {
-			log.Printf("[CORE] WG конфиг из кэша (%.0fs назад) — пропускаем DTLS exchange", time.Since(c.wgCacheAt).Seconds())
-			applyConfig(cached, true)
-		} else {
-			select {
-			case rawConf, ok := <-configCh:
-				if !ok || rawConf == "" {
-					return
-				}
-				c.wgCachePut(rawConf)
-				applyConfig(rawConf, false)
-			case <-ctx.Done():
-				return
-			}
-		}
-
-		// Ждём отмены контекста перед teardown. Без этого WG-интерфейс
-		// сносился бы сразу после поднятия, потому что defer выше исполняется
-		// при выходе из горутины, а без этого блока горутина выходит
-		// сразу после SetupWindowsWireGuard.
-		<-ctx.Done()
-	}()
-
-	var wg sync.WaitGroup
-	workerIDCounter := 1
-	var prevWaitReady <-chan struct{}
-
-	remaining := n
-	for g := 0; g < numGroups; g++ {
-		var myWaitReady <-chan struct{}
-		var mySignalReady chan<- struct{}
-
-		if g > 0 {
-			myWaitReady = prevWaitReady
-		}
-		if g < numGroups-1 {
-			ch := make(chan struct{})
-			mySignalReady = ch
-			prevWaitReady = ch
-		}
-
-		thisSize := groupSize
-		if remaining < groupSize {
-			thisSize = remaining
-		}
-		remaining -= thisSize
-		ids := make([]int, thisSize)
-		for i := range ids {
-			ids[i] = workerIDCounter
-			workerIDCounter++
-		}
-
-		gID := g + 1
-
-		wg.Add(1)
-		go func(groupID int, workerIds []int, startHashIndex int, waitR <-chan struct{}, sigR chan<- struct{}) {
-			defer wg.Done()
-			WorkerGroup(ctx, groupID, startHashIndex, tp, peer, disp, localPort,
-				true, configCh, workerIds, &c.pauseFlag,
-				c.cfg.DeviceID, c.cfg.Password, stats, waitR, sigR)
-		}(gID, ids, g, myWaitReady, mySignalReady)
-	}
-
+	// Снятие начинается сразу по отмене, не дожидаясь, пока разойдутся воркеры.
+	stopTeardown := context.AfterFunc(ctx, TeardownWindowsWireGuard)
 	go func() {
 		defer c.closeEvents()
 		defer c.cancel()
-		defer func() { _ = localConn.Close() }()
-		defer disp.Shutdown()
-
-		wg.Wait()
-		close(configCh)
-		<-configDone
+		err := client.Run(ctx, conn)
+		stopTeardown()
+		activeClient.CompareAndSwap(client, nil)
+		_ = conn.Close()
+		// Воркеры могли закончиться сами, а подъём — начаться уже после отмены:
+		// к этому месту новых подъёмов этой сессии быть не может.
+		TeardownWindowsWireGuard()
+		if errors.Is(err, transport.ErrWorkersStopped) {
+			log.Printf("[CORE] Подключение завершилось: %v", err)
+		}
 		c.emit(Event{Type: EventState, Status: "stopped"})
 		log.Println("[CORE] все воркеры завершены")
 	}()
-
 	return c.events, nil
+}
+
+// listenLocal открывает локальный сокет WireGuard. Прежний процесс мог ещё не
+// отпустить порт — ждём его, а затем берём любой свободный.
+func listenLocal(addr string) (net.PacketConn, error) {
+	for i := 1; i <= 5; i++ {
+		conn, err := net.ListenPacket("udp", addr)
+		if err == nil {
+			return conn, nil
+		}
+		log.Printf("[CORE] Порт %s занят, жду... (%d/5)", addr, i)
+		time.Sleep(time.Second)
+	}
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("listen fallback: %w", err)
+	}
+	log.Printf("[CORE] Fallback на динамический порт: %s (запрошено %s)", conn.LocalAddr(), addr)
+	return conn, nil
+}
+
+func (c *Core) logConfig(local net.Addr) {
+	log.Printf("[CORE] Слушаю: %s | Пир: %s | Device ID: %s", local, c.cfg.PeerAddr, c.cfg.DeviceID)
+	log.Printf("[CORE] VK Creds: %s | TLS: %s fingerprint | Captcha: %s | Obfs: %s",
+		transport.ActiveClientIds(), getActiveFingerprint(), c.cfg.CaptchaMode, c.cfg.ObfsMode)
+	if !c.cfg.AutoWG {
+		return
+	}
+	if c.cfg.NoDNSProxy {
+		log.Printf("[CORE] Windows WG: ON (iface=%s), DNS-прокси: OFF (системный DNS)", c.cfg.WGInterface)
+	} else {
+		log.Printf("[CORE] Windows WG: ON (iface=%s), DNS-прокси: ON → %v", c.cfg.WGInterface, c.cfg.dnsUpstream())
+	}
+}
+
+func (c Config) dnsUpstream() []string {
+	if !c.NoDNSProxy && len(c.DNSUpstream) == 0 {
+		return []string{"8.8.8.8", "1.1.1.1"}
+	}
+	return c.DNSUpstream
+}
+
+// setupWireGuardFn подменяется в тестах, чтобы не создавать адаптер.
+var setupWireGuardFn = SetupWindowsWireGuard
+
+// applyConfig поднимает адаптер, когда сервер выдал конфиг WireGuard.
+func (c *Core) applyConfig(ctx context.Context, conf transport.TunnelConfig) {
+	if ctx.Err() != nil || conf.WireGuard == "" {
+		return
+	}
+	wgConf := patchWGConfig(conf.WireGuard, c.cfg.WGConfigMTU)
+	redacted := redactWGConfig(wgConf)
+	log.Println("╔══════════════ WireGuard Конфиг ══════════════╗")
+	for _, line := range strings.Split(redacted, "\n") {
+		log.Printf("║ %-44s ║", line)
+	}
+	log.Println("╚══════════════════════════════════════════════╝")
+	c.emit(Event{Type: EventEvent, Name: "wg_config", Data: redacted})
+	if !c.cfg.AutoWG {
+		return
+	}
+	if err := setupWireGuardFn(wgConf, c.cfg.WGInterface, c.cfg.dnsUpstream(), c.cfg.ExcludeDomains); err != nil {
+		log.Printf("[CORE] WG setup error: %v", err)
+		c.emit(Event{Type: EventError, Msg: err.Error()})
+		return
+	}
+	if ctx.Err() != nil {
+		return // сессию уже остановили: снятие идёт следом
+	}
+	log.Printf("[CORE] WG %s поднят", c.cfg.WGInterface)
+	c.emit(Event{Type: EventEvent, Name: "wg_up", Data: c.cfg.WGInterface})
+	c.emit(Event{Type: EventState, Status: "connected"})
 }
 
 // Stop останавливает ядро.
@@ -455,15 +280,21 @@ func (c *Core) Stop() {
 			c.cancel()
 		}
 		SetEmitEvent(nil)
-		WebViewCaptchaHandler = nil
+		SetCaptchaHandler(nil)
 	})
 }
 
-// Pause приостанавливает воркеров (doze-mode).
-func (c *Core) Pause() { atomic.StoreInt32(&c.pauseFlag, 1) }
+// Pause приостанавливает запуск воркеров (doze-mode).
+func (c *Core) Pause() { c.setPaused(true) }
 
 // Resume возобновляет воркеров.
-func (c *Core) Resume() { atomic.StoreInt32(&c.pauseFlag, 0) }
+func (c *Core) Resume() { c.setPaused(false) }
+
+func (c *Core) setPaused(paused bool) {
+	if client := c.client.Load(); client != nil {
+		client.SetPaused(paused)
+	}
+}
 
 // SolveCaptcha передаёт токен капчи в ядро (через общий CaptchaResultChan).
 func (c *Core) SolveCaptcha(token string) {
@@ -471,58 +302,28 @@ func (c *Core) SolveCaptcha(token string) {
 	CaptchaResultChan <- token
 }
 
-// AddTurnIPs регистрирует TURN IP-адреса для исключения из туннеля
-// (чтобы трафик к ним не зацикливался через WG).
-func (c *Core) AddTurnIPs(urls []string) {
-	c.turnIPsMu.Lock()
-	defer c.turnIPsMu.Unlock()
-	seen := make(map[string]struct{}, len(c.turnIPs))
-	for _, ip := range c.turnIPs {
-		seen[ip] = struct{}{}
-	}
-	for _, u := range urls {
-		host, _, _ := net.SplitHostPort(strings.TrimPrefix(u, "turn:"))
-		if host == "" {
-			host = u
-		}
-		if host == "" {
-			continue
-		}
-		if _, ok := seen[host]; !ok {
-			seen[host] = struct{}{}
-			c.turnIPs = append(c.turnIPs, host)
-			AddTurnExcludeIP(host)
-		}
-	}
-}
-
-// GetTurnIPs возвращает все зарегистрированные TURN IP.
-func (c *Core) GetTurnIPs() []string {
-	c.turnIPsMu.Lock()
-	defer c.turnIPsMu.Unlock()
-	out := make([]string, len(c.turnIPs))
-	copy(out, c.turnIPs)
-	return out
-}
-
 // Snapshot — снимок текущей статистики для UI.
-type Snapshot struct {
-	ActiveConnections int32
-	TotalBytesUp      int64
-	TotalBytesDown    int64
+type Snapshot = transport.Snapshot
+
+// Stats возвращает текущий снимок; до Start() — нули.
+func (c *Core) Stats() Snapshot {
+	if client := c.client.Load(); client != nil {
+		return client.Stats()
+	}
+	return Snapshot{}
 }
 
-// Stats возвращает текущий снимок (для UI). Безопасно для вызова до Start()
-// (вернёт нули), но Start() уже должен был запустить stats.RunLoop.
-func (c *Core) Stats() Snapshot {
-	if c.stats == nil {
-		return Snapshot{}
+// PingEntry проверяет сервер полным подключением через один relay, не поднимая
+// туннель. Сокеты к TURN идут через физическую сеть, даже если трафиком сейчас
+// владеет другой туннель, а окна входа и капчи не открываются.
+func PingEntry(ctx context.Context, cfg Config) (time.Duration, error) {
+	client, err := transport.NewClient(ctx, cfg.withDefaults().clientConfig())
+	if err != nil {
+		return 0, err
 	}
-	return Snapshot{
-		ActiveConnections: atomic.LoadInt32(&c.stats.ActiveConnections),
-		TotalBytesUp:      atomic.LoadInt64(&c.stats.TotalBytesUp),
-		TotalBytesDown:    atomic.LoadInt64(&c.stats.TotalBytesDown),
-	}
+	physicalDials.Add(1)
+	defer physicalDials.Add(-1)
+	return client.Ping(WithoutInteraction(ctx))
 }
 
 // closeEvents закрывает канал событий ровно один раз и блокирует дальнейшие emit.

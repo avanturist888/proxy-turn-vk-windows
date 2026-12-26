@@ -442,7 +442,8 @@ func TestVkAPIJoinRedactsSecrets(t *testing.T) {
 	if strings.Contains(got, secret) || strings.Contains(got, "short1") || !strings.Contains(got, "abc") {
 		t.Fatalf("scrubVkText: %q", got)
 	}
-	if got := scrubVkError(&core.CallUnavailableError{Code: 951, Message: "call " + secret}, ""); strings.Contains(got.Error(), secret) {
+	wrapped := fmt.Errorf("call %s: %w", secret, &core.CallUnavailableError{Code: 951})
+	if got := scrubVkError(wrapped, ""); strings.Contains(got.Error(), secret) {
 		t.Fatalf("dead-call message must be scrubbed: %v", got)
 	} else if _, ok := got.(*core.CallUnavailableError); !ok {
 		t.Fatalf("dead-call type must survive scrubbing: %T", got)
@@ -862,6 +863,34 @@ func TestFetchVkAccountTurnCredsAuthFailureFallsBackToWebView(t *testing.T) {
 				t.Fatalf("expected fallback to wait for the VK window, got %T %v", err, err)
 			}
 		})
+	}
+}
+
+// Очередь держит окно VK. Пользователя ждём, только если оно видимо: он как раз
+// входит в аккаунт.
+func TestFetchVkAccountTurnCredsReportsVisibleWindow(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	withTestVkAPI(t, newTestJoiner(t, newFakeVK(), nil))
+	if err := acquireVkWebView(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer releaseVkWebView()
+	s := &vkWebSession{}
+	vkActiveSession.Store(s)
+	defer vkActiveSession.CompareAndSwap(s, nil)
+	for _, visible := range []bool{false, true} {
+		s.visible.Store(visible)
+		calls := 0
+		ctx, cancel := context.WithTimeout(context.Background(), 4*vkWindowPoll)
+		_, _, _, err := FetchVkAccountTurnCreds(ctx, nil, testHash, func() { calls++ })
+		cancel()
+		want := 0
+		if visible {
+			want = 1
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || calls != want {
+			t.Errorf("окно видимо %t: сообщений %d, %v", visible, calls, err)
+		}
 	}
 }
 

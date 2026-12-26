@@ -277,6 +277,7 @@ func (rt *wgRuntime) switchGateway(gw, iface string) {
 	if de != nil {
 		de.SetGateway(gw, iface)
 	}
+	networkChanged()
 	emitEvent(Event{Type: EventEvent, Name: "route_guard_switch", Data: fmt.Sprintf("gw=%s iface=%s", gw, iface)})
 }
 

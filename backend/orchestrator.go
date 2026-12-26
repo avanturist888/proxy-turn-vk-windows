@@ -679,6 +679,10 @@ type Orchestrator struct {
 	// strict — работа от SYSTEM: сохранённые параметры и профили проверяются
 	// при каждом подключении. Окно прежнего режима работает со своими файлами.
 	strict   bool
+	// managed — серверы выбирает переключатель (failoverController).
+	managed  atomic.Bool
+	// launchFn подменяется в тестах, чтобы не запускать ядро.
+	launchFn func(p ConnectParams, isReconnect bool) (*coreSession, error)
 	pipeline *pipelineController
 
 	// Автопереподключение.
@@ -698,6 +702,10 @@ type Orchestrator struct {
 	// счётчика вместе с переключением схемы.
 	vkAuthMu       sync.Mutex
 	vkAuthInFlight atomic.Int32
+
+	// userWaits — сколько окон сейчас ждут человека (вход VK, ручная капча). В
+	// отличие от vkAuthInFlight, автоматические запросы к VK сюда не входят.
+	userWaits atomic.Int32
 }
 
 // Параметры backoff автопереподключения.
@@ -754,7 +762,11 @@ func (o *Orchestrator) start(p ConnectParams, isReconnect bool) error {
 	o.sess = placeholder
 	o.mu.Unlock()
 
-	sess, err := o.launch(p, isReconnect)
+	launch := o.launchFn
+	if launch == nil {
+		launch = o.launch
+	}
+	sess, err := launch(p, isReconnect)
 	if err != nil {
 		o.mu.Lock()
 		if o.sess == placeholder {
@@ -791,6 +803,37 @@ func (o *Orchestrator) launch(p ConnectParams, isReconnect bool) (*coreSession, 
 		}
 	}()
 
+	cfg := o.coreConfig(&p, prof)
+
+	// Регистрируем решатель капчи и получатель кредов аккаунта VK
+	core.SetCaptchaHandler(o.solveCaptcha)
+	core.SetVkAccountCredsHandler(o.fetchVkAccountCreds)
+
+	c := core.New(cfg)
+	events, err := c.Start(o.appCtx)
+	if err != nil {
+		return nil, fmt.Errorf("core start: %w", err)
+	}
+
+	sess := &coreSession{c: c, doneCh: events, done: make(chan struct{}), params: p, isReconnect: isReconnect, peer: prof.PeerAddr, lw: lw}
+	ok = true
+	// Остановка по ошибке схемы — не «по кнопке»: для reconnect-сессий
+	// она приведёт к следующей попытке с backoff.
+	o.installPipeline(newPipelineControllerForMode(func() { o.stopSession(sess, false) }, p.VkAuthMode))
+	go o.forwardEvents(sess)
+	// Polling-цикл статистики для tray-иконки.
+	if o.onTray != nil {
+		go o.statsLoop(sess)
+	}
+	if p.AutoReconnect {
+		go o.watchdogLoop(sess)
+	}
+	return sess, nil
+}
+
+// coreConfig собирает параметры ядра. Недостающие режимы дописываются в p:
+// по нему сессию потом переподключают.
+func (o *Orchestrator) coreConfig(p *ConnectParams, prof *ProfileData) core.Config {
 	workers := p.Workers
 	if workers <= 0 {
 		workers = 24
@@ -852,7 +895,7 @@ func (o *Orchestrator) launch(p ConnectParams, isReconnect bool) (*coreSession, 
 	}
 	p.ObfsMode = core.NormalizeObfsMode(obfsMode)
 
-	cfg := core.Config{
+	return core.Config{
 		PeerAddr:              prof.PeerAddr,
 		Password:              prof.Password,
 		Hashes:                hashes,
@@ -876,31 +919,6 @@ func (o *Orchestrator) launch(p ConnectParams, isReconnect bool) (*coreSession, 
 		ExcludeDomains: p.ExcludeDomains,
 		ObfsMode:       p.ObfsMode,
 	}
-
-	// Регистрируем решатель капчи и получатель кредов аккаунта VK
-	core.WebViewCaptchaHandler = currentAuthUI().SolveCaptcha
-	core.SetVkAccountCredsHandler(o.fetchVkAccountCreds)
-
-	c := core.New(cfg)
-	events, err := c.Start(o.appCtx)
-	if err != nil {
-		return nil, fmt.Errorf("core start: %w", err)
-	}
-
-	sess := &coreSession{c: c, doneCh: events, done: make(chan struct{}), params: p, isReconnect: isReconnect, peer: prof.PeerAddr, lw: lw}
-	ok = true
-	// Остановка по ошибке схемы — не «по кнопке»: для reconnect-сессий
-	// она приведёт к следующей попытке с backoff.
-	o.installPipeline(newPipelineControllerForMode(func() { o.stopSession(sess, false) }, p.VkAuthMode))
-	go o.forwardEvents(sess)
-	// Polling-цикл статистики для tray-иконки.
-	if o.onTray != nil {
-		go o.statsLoop(sess)
-	}
-	if p.AutoReconnect {
-		go o.watchdogLoop(sess)
-	}
-	return sess, nil
 }
 
 // watchdogLoop перезапускает сессию, если поднятый туннель слишком долго
@@ -1038,7 +1056,17 @@ func (o *Orchestrator) forwardEvents(sess *coreSession) {
 	if o.scheduleReconnect(sess) {
 		return
 	}
-	ui.EventsEmit(o.appCtx, "state_changed", "disconnected", "")
+	o.emitDisconnected()
+}
+
+// emitDisconnected сообщает окну, что сессии больше нет. Пока подключением
+// управляет переключатель, это лишь пауза между серверами.
+func (o *Orchestrator) emitDisconnected() {
+	state := "disconnected"
+	if o.managed.Load() {
+		state = "reconnecting"
+	}
+	ui.EventsEmit(o.appCtx, "state_changed", state, "")
 }
 
 // scheduleReconnect решает, нужно ли поднимать сессию заново, и если да —
@@ -1220,8 +1248,14 @@ func (o *Orchestrator) Stop() bool {
 	// Пользователь нажал «Отключить»: отменяем ожидающее переподключение.
 	if o.cancelReconnect() {
 		ui.EventsEmit(o.appCtx, "log", "INFO", "[RECONNECT] Автопереподключение отменено")
-		ui.EventsEmit(o.appCtx, "state_changed", "disconnected", "")
+		o.emitDisconnected()
 	}
+	return o.stopCurrent()
+}
+
+// stopCurrent снимает текущую сессию, не трогая captive-вотчер: так один
+// сервер сменяет другой.
+func (o *Orchestrator) stopCurrent() bool {
 	o.mu.Lock()
 	sess := o.sess
 	o.mu.Unlock()
@@ -1295,11 +1329,55 @@ func (o *Orchestrator) SendCaptchaResult(token string) {
 // время получения (включая ожидание занятого окна VK, например открытого
 // «Войти в VK») этап VK и watchdog не обрывают сессию.
 func (o *Orchestrator) fetchVkAccountCreds(ctx context.Context, link string) (string, string, []string, error) {
-	o.beginVKAuth()
-	defer o.endVKAuth()
+	if core.InteractionAllowed(ctx) { // фоновая проверка к сессии не относится
+		o.beginVKAuth()
+		defer o.endVKAuth()
+	}
+	begin, end := o.userWait()
+	defer end()
 	return currentAuthUI().FetchTurnCreds(ctx, o.appCtx, link, func() {
+		begin()
 		log.Printf("[VK Auth] Требуется вход в аккаунт VK — войдите в открывшемся окне")
 	})
+}
+
+// solveCaptcha передаёт капчу окну. Человека ждут только ручные режимы: auto
+// решает скрытое окно.
+func (o *Orchestrator) solveCaptcha(ctx context.Context, mode, redirectURI, sessionToken string) (string, error) {
+	if manualCaptcha(mode) {
+		begin, end := o.userWait()
+		begin()
+		defer end()
+		// Окно об отмене ctx не знает и может вернуться позже остановки сессии.
+		defer context.AfterFunc(ctx, end)()
+	}
+	return currentAuthUI().SolveCaptcha(mode, redirectURI, sessionToken)
+}
+
+func manualCaptcha(mode string) bool { return mode == "manual" || mode == "selected" }
+
+// userWait — границы одного ожидания человека. begin после end ничего не
+// делает: сообщение окна может опоздать.
+func (o *Orchestrator) userWait() (begin, end func()) {
+	var mu sync.Mutex
+	waiting, over := false, false
+	begin = func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if !waiting && !over {
+			waiting = true
+			o.userWaits.Add(1)
+		}
+	}
+	end = func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if waiting {
+			o.userWaits.Add(-1)
+		}
+		waiting, over = false, true
+	}
+	return begin, end
 }
 
 func (o *Orchestrator) currentPipeline() *pipelineController {

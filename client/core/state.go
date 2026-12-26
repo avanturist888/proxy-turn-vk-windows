@@ -1,60 +1,78 @@
 package core
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 )
 
-// CaptchaResultChan — канал для получения токена капчи из внешнего решателя.
-// Wails backend читает токен из WebView и пишет в этот канал через
-// (c *Core) SolveCaptcha(token). creds.go ждёт ответа.
+// CaptchaResultChan — токен капчи от внешнего решателя (консоль), когда
+// обработчик не задан. Пишет туда и (c *Core) SolveCaptcha.
 var CaptchaResultChan = make(chan string, 1)
 
-var captchaModeValue atomic.Value
+// CaptchaHandler показывает пользователю капчу и возвращает success_token. ctx
+// отменяется, когда ответ больше не нужен.
+type CaptchaHandler func(ctx context.Context, mode, redirectURI, sessionToken string) (string, error)
 
-func init() {
-	captchaModeValue.Store("auto")
+var captchaHandler atomic.Pointer[CaptchaHandler]
+
+// SetCaptchaHandler задаёт решатель капчи окном; nil — ядро шлёт событие
+// captcha_required и ждёт токен в CaptchaResultChan.
+func SetCaptchaHandler(h CaptchaHandler) {
+	if h == nil {
+		captchaHandler.Store(nil)
+		return
+	}
+	captchaHandler.Store(&h)
 }
 
-// normalizeCaptchaMode — допустимые значения: auto, rjs, wv.
-func normalizeCaptchaMode(mode string) string {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "auto", "rjs", "wv":
-		return strings.ToLower(strings.TrimSpace(mode))
+type noInteractionKey struct{}
+
+// WithoutInteraction помечает фоновую проверку: окна входа и капчи в ней не
+// открываются — запрос, которому нужен человек, завершается ошибкой.
+func WithoutInteraction(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noInteractionKey{}, true)
+}
+
+// InteractionAllowed — можно ли показать пользователю окно.
+func InteractionAllowed(ctx context.Context) bool { return ctx.Value(noInteractionKey{}) == nil }
+
+// ErrInteractionRequired — фоновой проверке понадобился человек.
+var ErrInteractionRequired = errors.New("non_interactive: нужно действие пользователя")
+
+func solveCaptcha(ctx context.Context, mode, redirectURI, sessionToken string) (string, error) {
+	if !InteractionAllowed(ctx) {
+		return "", ErrInteractionRequired
+	}
+	if h := captchaHandler.Load(); h != nil {
+		return (*h)(ctx, mode, redirectURI, sessionToken)
+	}
+	drainCaptchaResult()
+	emitEvent(Event{Type: EventEvent, Name: "captcha_required", Data: fmt.Sprintf("%s|%s|%s", mode, redirectURI, sessionToken)})
+	select {
+	case token := <-CaptchaResultChan:
+		token = strings.TrimSpace(token)
+		if strings.HasPrefix(strings.ToLower(token), "error:") {
+			return "", errors.New(token)
+		}
+		return token, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// drainCaptchaResult — выкидывает устаревший токен из канала, если там что-то есть.
+func drainCaptchaResult() {
+	select {
+	case <-CaptchaResultChan:
 	default:
-		return "auto"
 	}
 }
 
-// setCaptchaMode — устанавливает режим, возвращает нормализованное значение.
-func setCaptchaMode(mode string) string {
-	normalized := normalizeCaptchaMode(mode)
-	captchaModeValue.Store(normalized)
-	return normalized
-}
-
-// getCaptchaMode — текущий режим, "auto" если не задан.
-func getCaptchaMode() string {
-	mode, _ := captchaModeValue.Load().(string)
-	if mode == "" {
-		return "auto"
-	}
-	return mode
-}
-
-// WebViewCaptchaHandler вызывается когда нужна WebView-капча.
-// Если nil, используется стандартный stdout+CaptchaResultChan путь (CLI/Android).
-// Хендлер должен вернуть success_token или ошибку.
-var WebViewCaptchaHandler func(mode, redirectURI, sessionToken string) (string, error)
-
-// emitEventPtr — глобальный эмиттер событий (captcha_required, dtls_ok и т.п.).
-// Устанавливается ядром при старте через SetEmitEvent и сбрасывается при Stop.
-//
-// Хранится атомарно: раньше это была обычная переменная `EmitEvent`, и
-// паттерн `if EmitEvent != nil { EmitEvent(...) }` из воркер-горутин гонялся
-// с `EmitEvent = nil` в Core.Stop(). Между проверкой и вызовом переменная
-// успевала обнулиться → nil-func call → паника всего процесса. Теперь
-// указатель читается ровно один раз.
+// emitEventPtr — получатель событий текущего Core; хранится атомарно: Stop
+// снимает его, пока другие горутины ещё сообщают о событиях.
 var emitEventPtr atomic.Pointer[func(Event)]
 
 // SetEmitEvent устанавливает (или сбрасывает, если nil) глобальный эмиттер.
@@ -72,12 +90,3 @@ func emitEvent(ev Event) {
 		(*p)(ev)
 	}
 }
-
-// drainCaptchaResult — выкидывает устаревший токен из канала, если там что-то есть.
-func drainCaptchaResult() {
-	select {
-	case <-CaptchaResultChan:
-	default:
-	}
-}
-

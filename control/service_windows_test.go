@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -130,6 +132,66 @@ func TestPipeOwnerCheck(t *testing.T) {
 	defer windows.CloseHandle(h)
 	if err := checkPipeOwner(h, windows.WinLocalSystemSid); !errors.Is(err, ErrNotService) {
 		t.Fatalf("чужой канал принят за службу: %v", err)
+	}
+}
+
+// CallPipe говорит только с программой своего пользователя: чужому каналу
+// запрос не отправляется.
+func TestCallPipeChecksOwner(t *testing.T) {
+	name := testPipe(t)
+	l, err := Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	var asked atomic.Int32
+	go Serve(l, func(Request) Response { asked.Add(1); return Response{OK: true} })
+	if resp, err := CallPipe(name, Request{Cmd: CmdQuit}, 5*time.Second); err != nil || !resp.OK {
+		t.Fatalf("свой канал: %+v, %v", resp, err)
+	}
+
+	orig := ownPipeSID
+	t.Cleanup(func() { ownPipeSID = orig })
+	ownPipeSID = func() (*windows.SID, error) { return windows.CreateWellKnownSid(windows.WinLocalSystemSid) }
+	if _, err := CallPipe(name, Request{Cmd: CmdQuit}, 5*time.Second); !errors.Is(err, ErrNotService) || asked.Load() != 1 {
+		t.Fatalf("чужой канал: %v, запросов %d", err, asked.Load())
+	}
+}
+
+// Канал без доступа и канал, который всё время занят, тоже не наша программа.
+func TestCallPipeDeniedOrBusy(t *testing.T) {
+	for what, c := range map[string]struct {
+		sddl string
+		want error
+	}{
+		"нет доступа": {"D:P(D;;GA;;;WD)", os.ErrPermission},
+		"занят":       {"D:P(A;;GA;;;WD)", ErrNotService},
+	} {
+		t.Run(what, func(t *testing.T) {
+			name := testPipe(t)
+			sd, err := windows.SecurityDescriptorFromString(c.sddl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sa := &windows.SecurityAttributes{SecurityDescriptor: sd}
+			sa.Length = uint32(unsafe.Sizeof(*sa))
+			p, _ := windows.UTF16PtrFromString(name)
+			h, err := windows.CreateNamedPipe(p, windows.PIPE_ACCESS_DUPLEX, 0, 1, 0, 0, 0, sa)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer windows.CloseHandle(h)
+			if c.want == ErrNotService { // единственный экземпляр занят своим же клиентом
+				own, err := openPipe(name, time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer windows.CloseHandle(own)
+			}
+			if _, err := CallPipe(name, Request{Cmd: CmdStatus}, time.Second); !errors.Is(err, c.want) {
+				t.Fatalf("err = %v, нужен %v", err, c.want)
+			}
+		})
 	}
 }
 

@@ -215,7 +215,7 @@ func (j *vkAPIJoiner) join(ctx context.Context, hash string) (creds turnCredsPay
 	}
 	if apiErr := vkResponseError("join", joined); apiErr != nil {
 		if isDeadJoinError(apiErr) {
-			return creds, &core.CallUnavailableError{Code: apiErr.Code, Message: "call unavailable"}
+			return creds, &core.CallUnavailableError{Code: apiErr.Code}
 		}
 		return creds, apiErr
 	}
@@ -592,7 +592,7 @@ func scrubVkError(err error, hash string) error {
 	}
 	var dead *core.CallUnavailableError
 	if errors.As(err, &dead) {
-		return &core.CallUnavailableError{Code: dead.Code, Message: scrubVkText(dead.Message, hash)}
+		return &core.CallUnavailableError{Code: dead.Code}
 	}
 	var apiErr *vkAPIError
 	if errors.As(err, &apiErr) {

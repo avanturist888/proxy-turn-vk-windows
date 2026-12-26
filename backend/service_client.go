@@ -448,7 +448,12 @@ func (a *App) runAuth(ctx context.Context, r control.AuthRequest) (res control.A
 	case control.AuthCaptcha:
 		res.Token, err = currentAuthUI().SolveCaptcha(r.Mode, r.RedirectURI, r.SessionToken)
 	case control.AuthTurnCreds:
-		res.User, res.Pass, res.URLs, err = currentAuthUI().FetchTurnCreds(ctx, a.ctx, r.Link, nil)
+		if r.Quiet {
+			ctx = core.WithoutInteraction(ctx)
+		}
+		res.User, res.Pass, res.URLs, err = currentAuthUI().FetchTurnCreds(ctx, a.ctx, r.Link, func() {
+			go a.svc.authInteractive(r.ID) // окно ответа службы не ждёт
+		})
 	default:
 		err = fmt.Errorf("окно не знает запроса %q — обновите приложение", r.Kind)
 	}
@@ -463,6 +468,14 @@ func (a *App) runAuth(ctx context.Context, r control.AuthRequest) (res control.A
 		return control.AuthResult{Cancelled: true}
 	}
 	return control.AuthResult{Error: authErrorText(err.Error())}
+}
+
+// authInteractive сообщает службе, что запрос id ждёт пользователя: пока он
+// отвечает, она не уходит на другой способ связи.
+func (c *serviceClient) authInteractive(id string) {
+	if _, err := c.call(control.Request{Cmd: control.CmdAuthInteractive, Auth: &control.AuthResult{ID: id}}, 10*time.Second); err != nil {
+		log.Printf("[VK Auth] Служба не узнала об открытом окне: %v", err)
+	}
 }
 
 func (c *serviceClient) submitAuth(res control.AuthResult) error {

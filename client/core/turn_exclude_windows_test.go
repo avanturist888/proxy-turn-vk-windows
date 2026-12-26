@@ -8,9 +8,10 @@ import (
 	"net"
 	"reflect"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
+
+	"wg-turn-client/wdttcore/transport"
 )
 
 const (
@@ -215,135 +216,68 @@ func TestTurnRoutesRolledBackWhenGuardNeverStarted(t *testing.T) {
 	stub.check(t, "после отката", turnTestIP1, turnTestIP2)
 }
 
-// При обновлении кредов новый TURN IP получает /32 маршрут до публикации
-// credentials: соседний воркер не может увидеть новый URL и открыть сокет,
-// пока установка маршрута не завершилась.
-func TestTurnExcludeInstalledBeforeRefreshedCredsPublished(t *testing.T) {
+// Сокет к TURN-серверу не открывается, пока для него не установлен /32 маршрут:
+// иначе пакеты ушли бы в собственный туннель. Идёт настоящее ядро с хуками
+// приложения, подменены только креды, маршрут и сам сокет.
+func TestTurnSocketOpensOnlyAfterRoute(t *testing.T) {
 	rt, stub, _ := newTurnRouteTest(t)
 	activateWGRuntime(rt)
-
-	initialURL := "turn:" + turnTestIP1 + ":3478"
-	refreshedURL := "turn:" + turnTestIP2 + ":3478"
-
-	route2Entered := make(chan struct{})
-	route2Release := make(chan struct{})
-	var route2EnteredOnce sync.Once
-	var route2ReleaseOnce sync.Once
-	releaseRoute2 := func() { route2ReleaseOnce.Do(func() { close(route2Release) }) }
-	defer releaseRoute2()
-
-	var route2Installed atomic.Bool
-	stub.fn = func(ip string) error {
-		if ip == turnTestIP2 {
-			route2EnteredOnce.Do(func() { close(route2Entered) })
-			<-route2Release
-			route2Installed.Store(true)
-		}
+	stub.fn = func(string) error {
+		time.Sleep(20 * time.Millisecond) // установка маршрута не мгновенна
 		return nil
 	}
 
-	var fetchCalls atomic.Int32
-	fetchCreds := func(_ context.Context, _ string, _ int) (string, string, []string, error) {
-		if fetchCalls.Add(1) == 1 {
-			return "user-1", "pass-1", []string{initialURL}, nil
-		}
-		return "user-2", "pass-2", []string{refreshedURL}, nil
-	}
-
-	w2SawInitialWhileBlocked := make(chan struct{})
-	w2SawRefreshed := make(chan struct{})
-	var w2InitialOnce sync.Once
-	var w2RefreshedOnce sync.Once
-	var w1Triggered atomic.Bool
-	var w2Waited atomic.Bool
-
-	runSession := func(
-		ctx context.Context, _ *TurnParams, _ *net.UDPAddr, _ *Dispatcher, _ string,
-		_ bool, _ chan<- string, wid int, creds *Credentials, _, _ string, _ *Stats, _ func(bool),
-	) (bool, error) {
-		hasRefreshed := false
-		for _, u := range creds.TurnURLs {
-			if u == refreshedURL {
-				hasRefreshed = true
-			}
-		}
-		if hasRefreshed && !route2Installed.Load() {
-			t.Errorf("воркер %d получил новый TURN URL %s до завершения установки /32 маршрута", wid, refreshedURL)
-		}
-		if wid == 1 {
-			if w1Triggered.CompareAndSwap(false, true) {
-				return false, errors.New("TURN allocate error 401 unauthorized")
-			}
-			<-ctx.Done()
-			return false, ctx.Err()
-		}
-
-		// wid == 2: дожидаемся начала установки маршрута нового TURN IP,
-		// переподключаемся и читаем снимок creds, пока установка заблокирована.
-		if w2Waited.CompareAndSwap(false, true) {
-			select {
-			case <-route2Entered:
-				return false, context.DeadlineExceeded
-			case <-ctx.Done():
-				return false, ctx.Err()
-			}
-		}
-		if !hasRefreshed {
-			w2InitialOnce.Do(func() { close(w2SawInitialWhileBlocked) })
-			select {
-			case <-route2Release:
-				return false, context.DeadlineExceeded
-			case <-ctx.Done():
-				return false, ctx.Err()
-			}
-		}
-
+	prevHandler := GetVkAccountCredsHandler()
+	links := map[string]string{"route-order-link-1": turnTestIP1, "route-order-link-2": turnTestIP2}
+	SetVkAccountCredsHandler(func(_ context.Context, link string) (string, string, []string, error) {
+		return "user-" + link, "pass", []string{"turn:" + links[link] + ":3478?transport=udp"}, nil
+	})
+	hooks := platformHooks()
+	dialed := make(chan string, 64)
+	hooks.DialUDP = func(_ context.Context, address string) (net.Conn, error) {
+		ip, _, _ := net.SplitHostPort(address)
 		rt.turnMu.Lock()
-		installed := rt.turnRoutes[turnTestIP2]
+		installed := rt.turnRoutes[ip]
 		rt.turnMu.Unlock()
 		if !installed {
-			t.Errorf("воркер %d получил %s, но маршрута нет в turnRoutes", wid, refreshedURL)
+			t.Errorf("сокет к %s открывается раньше маршрута", ip)
 		}
-		w2RefreshedOnce.Do(func() { close(w2SawRefreshed) })
-		<-ctx.Done()
-		return false, ctx.Err()
+		select {
+		case dialed <- ip:
+		default:
+		}
+		return nil, errors.New("тест без сети")
 	}
+	transport.SetPlatformHooks(hooks)
+	t.Cleanup(func() {
+		transport.SetPlatformHooks(platformHooks())
+		SetVkAccountCredsHandler(prevHandler)
+	})
 
+	client, err := transport.NewClient(context.Background(), Config{
+		PeerAddr: "127.0.0.1:9", Password: "pwd", VkAuthMode: "account", Workers: 4, AccountWorkersPerHash: 2,
+		Hashes: []string{"route-order-link-1", "route-order-link-2"},
+	}.clientConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	var pause int32
 	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		workerGroupWithHooks(
-			ctx, 99, 0, &TurnParams{Hashes: []string{"test-hash-refresh"}},
-			nil, nil, "9000", false, nil, []int{1, 2}, &pause,
-			"dev", "pwd", NewStats(), nil, nil, "anonymous",
-			fetchCreds, runSession, 0,
-		)
-	}()
+	go func() { defer close(done); _ = client.Run(ctx, conn) }()
+	defer func() { cancel(); waitClosed(t, done, "ядро не остановилось") }()
 
-	waitClosed(t, route2Entered, "обновление кредов не дошло до установки маршрута нового TURN IP")
-	select {
-	case <-w2SawInitialWhileBlocked:
-	case <-time.After(3 * time.Second):
-		t.Fatal("соседний воркер не перечитал creds во время установки нового маршрута")
+	seen := map[string]bool{}
+	for deadline := time.After(10 * time.Second); len(seen) < 2; {
+		select {
+		case ip := <-dialed:
+			seen[ip] = true
+		case <-deadline:
+			t.Fatalf("сокеты открывались только к %v", seen)
+		}
 	}
-
-	releaseRoute2()
-
-	select {
-	case <-w2SawRefreshed:
-	case <-time.After(3 * time.Second):
-		t.Fatal("соседний воркер не получил обновлённый TURN URL после установки маршрута")
-	}
-
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("workerGroupWithHooks не завершилась после отмены контекста")
-	}
-	stub.check(t, "после обновления кредов", turnTestIP1, turnTestIP2)
 }

@@ -14,6 +14,8 @@ func dial(string, time.Duration) (pipeConn, error) { return nil, errUnsupported 
 
 func dialService(string, time.Duration) (pipeConn, error) { return nil, errUnsupported }
 
+func dialOwn(string, time.Duration) (pipeConn, error) { return nil, errUnsupported }
+
 // ListenOptions — параметры канала (см. pipe_windows.go).
 type ListenOptions struct {
 	Name        string

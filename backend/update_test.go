@@ -375,6 +375,7 @@ func TestAppApplyFailedLaunchTriggersReconnectAndPrecheckBlocksBeforeStop(t *tes
 		stopTunnelFn:  func() bool { stopCalls++; return true },
 		reconnectFn:   func(profile string) { reconnectedProfile = profile },
 	}
+	defer app.stopControl() // откат снова открывает канал управления
 	app.updateOpMu.Lock()
 	err = app.applyStagedAndRestartLocked(pending, false)
 	app.updateOpMu.Unlock()

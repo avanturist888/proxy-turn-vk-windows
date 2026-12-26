@@ -251,8 +251,12 @@ func TestDeleteHostRoute(t *testing.T) {
 	}
 }
 
-// Настоящая таблица читается (только чтение).
+// Настоящая таблица читается (только чтение) — лишь по явной просьбе: обычный
+// прогон к системе не обращается.
 func TestReadRoutes(t *testing.T) {
+	if os.Getenv("WDTT_LIVE_ROUTES") != "1" {
+		t.Skip("читает таблицу маршрутов системы: задайте WDTT_LIVE_ROUTES=1")
+	}
 	if _, err := readRoutes(); err != nil {
 		t.Fatal(err)
 	}

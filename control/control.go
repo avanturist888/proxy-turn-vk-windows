@@ -92,16 +92,18 @@ const (
 )
 
 type Status struct {
-	State    string        `json:"state"`
-	Profile  string        `json:"profile,omitempty"`
-	Peer     string        `json:"peer,omitempty"`
-	Workers  int32         `json:"workers"`
-	RxBytes  int64         `json:"rx"`
-	TxBytes  int64         `json:"tx"`
-	UpSince  string        `json:"upSince,omitempty"` // RFC3339, когда туннель поднялся
-	LogFile  string        `json:"logFile,omitempty"`
-	Version  string        `json:"version,omitempty"`
-	PID      int           `json:"pid"`
+	State   string `json:"state"`
+	Profile string `json:"profile,omitempty"`
+	Peer    string `json:"peer,omitempty"`
+	Workers int32  `json:"workers"`
+	RxBytes int64  `json:"rx"`
+	TxBytes int64  `json:"tx"`
+	UpSince string `json:"upSince,omitempty"` // RFC3339, когда туннель поднялся
+	LogFile string `json:"logFile,omitempty"`
+	Version string `json:"version,omitempty"`
+	PID     int    `json:"pid"`
+	// Carrier — чем сейчас держится связь, если включено переключение носителей.
+	Carrier  string        `json:"carrier,omitempty"`
 	Profiles []ProfileInfo `json:"profiles,omitempty"`
 }
 
@@ -183,11 +185,18 @@ var ErrNotRunning = errors.New("приложение WDTT не запущено"
 // ErrNotRunning) — канала нет, приложение не запущено; другая ошибка —
 // приложение есть, но не ответило как надо (зависло, занято, сбой ответа).
 func Call(req Request, timeout time.Duration) (Response, error) {
-	return call(req, timeout, dial)
+	return call(PipeName(), req, timeout, dial)
 }
 
-func call(req Request, timeout time.Duration, dial func(string, time.Duration) (pipeConn, error)) (Response, error) {
-	c, err := dial(PipeName(), 2*time.Second)
+// CallPipe — Call к каналу программы, которую запустил этот же пользователь (у
+// службы — SYSTEM): она говорит на том же протоколе. ErrNotService — на канале
+// отвечает кто-то другой, запрос ему не отправлен.
+func CallPipe(pipe string, req Request, timeout time.Duration) (Response, error) {
+	return call(pipe, req, timeout, dialOwn)
+}
+
+func call(pipe string, req Request, timeout time.Duration, dial func(string, time.Duration) (pipeConn, error)) (Response, error) {
+	c, err := dial(pipe, 2*time.Second)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return Response{}, fmt.Errorf("%w: %v", ErrNotRunning, err)

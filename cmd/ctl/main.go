@@ -61,6 +61,14 @@ const usage = `WDTT — управление туннелем из консол�
                         и оставило 127.0.0.1 (нужны права администратора;
                         --backup-only восстанавливает только по сохранённой копии)
 
+  wdtt failover status  чем держится связь: сервер, носитель, последний переход
+  wdtt failover set [--entries a,b | --entries none] [--fallback on|off]
+                        запасные серверы по порядку и резервный носитель без VK
+                        (только со службой)
+  wdtt config status    какой подписанный конфиг принят
+  wdtt config apply <файл>
+                        проверить подпись и применить конфиг (только со службой)
+
 Сервер можно назвать именем профиля или адресом (203.0.113.10).
 
 Если связи нет:  wdtt check  →  wdtt switch  →  wdtt logs
@@ -104,6 +112,10 @@ func main() {
 		code = cmdUpdate(args)
 	case "svc", "service":
 		code = cmdSvc(args)
+	case "failover":
+		code = cmdFailover(args)
+	case "config":
+		code = cmdConfig(args)
 	case "restore-dns":
 		code = cmdRestoreDNS(args)
 	case "help", "-h", "--help", "/?":
@@ -165,7 +177,9 @@ func printStatus(st *control.Status) {
 		}
 		fmt.Printf("Сервер:    %s\n", srv)
 	}
-	if st.State == control.StateConnected || st.State == control.StateStalled {
+	if st.Carrier == control.CarrierOlcRTC {
+		fmt.Printf("Носитель:  %s\n", carrierRu[st.Carrier])
+	} else if st.State == control.StateConnected || st.State == control.StateStalled {
 		fmt.Printf("Воркеры:   %d\n", st.Workers)
 		fmt.Printf("Трафик:    ↓ %s  ↑ %s\n", human(st.RxBytes), human(st.TxBytes))
 	}

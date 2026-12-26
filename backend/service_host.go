@@ -29,6 +29,10 @@ type ServiceHost struct {
 	events *eventHub
 	ready  atomic.Bool
 
+	failover *failoverController
+	routes   *routeJournalWriter // nil в изолированном прогоне
+	remote   *remoteConfig
+
 	redactFn  atomic.Pointer[func(string) string]
 	profileMu sync.Mutex // чтение-изменение-запись профилей и исключений
 	updateMu  sync.Mutex // одно обновление за раз
@@ -71,6 +75,14 @@ func NewServiceHost(cfg ServiceHostConfig) *ServiceHost {
 	a.orch = NewOrchestrator(h.lifeCtx, nil)
 	a.orch.strict = true
 	h.app = a
+	a.failover = newFailoverController(a.orch, func() error { return a.ensureDNSLock(5 * time.Second) },
+		newOlcRTCCarrier(defaultOlcRTCDeps(cfg.Layout.ConfigDir(), a.releaseDNSLock)))
+	h.failover = a.failover
+	h.remote = newRemoteConfig(cfg.Layout)
+	if !cfg.Layout.Isolated {
+		h.routes = newRouteJournalWriter(cfg.Layout.Routes())
+		core.SetRouteJournalHook(h.routes.add, h.routes.remove)
+	}
 	h.refreshSecrets()
 	return h
 }
@@ -88,6 +100,10 @@ func (h *ServiceHost) Start(restore bool, profile string) {
 			log.Printf("[DNS] Не удалось вернуть DNS из резервной копии: %v", err)
 		}
 	}
+	if err := h.failover.Cleanup(); err != nil { // повторится перед подключением
+		log.Printf("[РЕЗЕРВ] %v", err)
+	}
+	h.finishRemoteConfig()
 	if _, err := h.app.orch.readLastParams(); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Printf("[SVC] Параметры прошлого подключения не приняты: %v", err)
 	}
@@ -103,8 +119,9 @@ func (h *ServiceHost) Start(restore bool, profile string) {
 	}
 }
 
-// restoreTunnel подключается в фоне; мьютекс DNS может ещё держать задача
-// восстановления DNS или закрывающееся приложение.
+// restoreTunnel подключается в фоне и повторяет попытки, пока место занято:
+// мьютекс DNS может ещё держать задача восстановления DNS или закрывающееся
+// приложение, а TUN — резервный носитель от прошлого запуска.
 func (h *ServiceHost) restoreTunnel(profile string) {
 	ctx, cancel := context.WithCancel(h.lifeCtx)
 	h.restoreMu.Lock()
@@ -120,16 +137,19 @@ func (h *ServiceHost) restoreTunnel(profile string) {
 			if err == nil {
 				h.connectMu.Lock()
 				if ctx.Err() == nil {
-					if err := h.ensureParams(profile); err != nil {
-						log.Printf("[SVC] Туннель не восстановлен: %v", err)
-					} else if err := h.app.orch.ConnectPersistent(profile); err != nil {
-						log.Printf("[SVC] Туннель не восстановлен: %v", err)
+					if err = h.ensureParams(profile); err == nil {
+						err = h.failover.ConnectPersistent(profile)
 					}
 				}
 				h.connectMu.Unlock()
-				return
+				if !errors.Is(err, errReserveLeft) {
+					if err != nil {
+						log.Printf("[SVC] Туннель не восстановлен: %v", err)
+					}
+					return
+				}
 			}
-			log.Printf("[SVC] Жду мьютекс DNS: %v", err)
+			log.Printf("[SVC] Подключение отложено: %v", err)
 			select {
 			case <-ctx.Done():
 				return
@@ -165,18 +185,13 @@ func (h *ServiceHost) Shutdown(fast bool) bool {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	stopped := h.app.orch.Stop()
+	stopped := h.failover.Stop()
 	if !stopped {
 		log.Printf("[SVC] Туннель не успел сняться до выхода")
 	}
 	h.lifeCancel()
-	h.app.dnsLockMu.Lock()
-	unlock := h.app.unlockDNS
-	h.app.unlockDNS = nil
-	h.app.dnsLockMu.Unlock()
-	if unlock != nil {
-		unlock()
-	}
+	h.routes.flush()
+	h.app.releaseDNSLock()
 	return stopped
 }
 
@@ -236,8 +251,18 @@ func (h *ServiceHost) fail(err error) control.Response {
 	return control.Response{Error: h.redact(err.Error()), Status: h.status()}
 }
 
+// appControl — команда, которую выполняет само приложение.
+func (h *ServiceHost) appControl(req control.Request) control.Response {
+	return h.redactError(h.app.handleControl(req))
+}
+
+func (h *ServiceHost) redactError(r control.Response) control.Response {
+	r.Error = h.redact(r.Error)
+	return r
+}
+
 func (h *ServiceHost) status() *control.Status {
-	st := h.app.orch.Status()
+	st := h.failover.Status()
 	st.Profiles = h.app.profileInfos()
 	return &st
 }
@@ -261,6 +286,11 @@ func (h *ServiceHost) Handle(req control.Request) control.Response {
 		}}
 	case control.CmdEvents:
 		return control.Response{OK: true, Events: h.events.poll(req.Since, time.Duration(req.WaitMs)*time.Millisecond)}
+	case control.CmdAuthInteractive:
+		if req.Auth == nil || !h.events.interactive(req.Auth.ID) {
+			return control.Response{Error: "запрос авторизации не найден или уже завершён"}
+		}
+		return control.Response{OK: true}
 	case control.CmdSubmitAuth:
 		if req.Auth != nil {
 			if err := validateAuth(req.Auth); err != nil {
@@ -283,7 +313,7 @@ func (h *ServiceHost) Handle(req control.Request) control.Response {
 	}
 	switch req.Cmd {
 	case control.CmdStatus, control.CmdSelect, control.CmdRestoreDNS:
-		return h.app.handleControl(req)
+		return h.appControl(req)
 	case control.CmdStart, control.CmdSwitch, control.CmdReconnect:
 		return h.connect(req)
 	case control.CmdStop, control.CmdQuit:
@@ -298,9 +328,15 @@ func (h *ServiceHost) Handle(req control.Request) control.Response {
 		return h.settings(req.Params)
 	case control.CmdExclusions:
 		return h.exclusions(req.Params)
+	case control.CmdFailover:
+		return h.failoverCommand(req.Params)
+	case control.CmdConfigStatus:
+		return dataResponse(h.remote.status())
+	case control.CmdConfigApply:
+		return h.applyRemoteConfig(req.Params)
 	case control.CmdUpdate:
 		if req.CheckOnly {
-			return h.app.handleControlUpdate(req)
+			return h.redactError(h.app.handleControlUpdate(req))
 		}
 		return h.applyUpdate(req)
 	case control.CmdApplyUpdate:
@@ -351,7 +387,7 @@ func (h *ServiceHost) connect(req control.Request) control.Response {
 		if err := h.ensureParams(req.Profile); err != nil {
 			return h.fail(err)
 		}
-		if resp = h.app.handleControl(req); !resp.OK {
+		if resp = h.appControl(req); !resp.OK {
 			return resp
 		}
 	}
@@ -375,7 +411,7 @@ func (h *ServiceHost) startWithParams(raw json.RawMessage) error {
 		return err
 	}
 	h.refreshSecrets(p) // до запуска: лог сессии уже может содержать новые хеши
-	return h.app.orch.Start(p)
+	return h.failover.Start(p)
 }
 
 // unmaskParams возвращает сохранённые секреты на место меток.
@@ -405,7 +441,7 @@ func (h *ServiceHost) disconnect(quit bool) control.Response {
 	// туннель снова пользователь не просил.
 	last, _ := h.app.orch.LastParams()
 	h.setDesired(service.Desired{Profile: last.Profile, UserStopped: true})
-	resp := h.app.handleControl(control.Request{Cmd: control.CmdStop})
+	resp := h.appControl(control.Request{Cmd: control.CmdStop})
 	if resp.OK && quit {
 		resp.Message = "туннель отключён, служба продолжает работать"
 	}
@@ -530,6 +566,41 @@ func (h *ServiceHost) exclusions(raw json.RawMessage) control.Response {
 		}
 	}
 	return dataResponse(h.app.GetExcludeDomains())
+}
+
+// failoverCommand показывает состояние переключения, а с параметрами — меняет
+// список запасных серверов и разрешение на резервный носитель.
+func (h *ServiceHost) failoverCommand(raw json.RawMessage) control.Response {
+	if len(raw) > 0 {
+		var in control.FailoverConfig
+		if err := decodeStrict(raw, &in); err != nil {
+			return h.fail(err)
+		}
+		h.profileMu.Lock()
+		defer h.profileMu.Unlock()
+		profiles := h.app.profileInfos()
+		err := h.failover.configure(in, func(name string) (string, bool) {
+			for _, p := range profiles {
+				if strings.EqualFold(p.Name, name) {
+					return p.Name, true
+				}
+			}
+			return "", false
+		})
+		if err != nil {
+			return h.fail(err)
+		}
+	}
+	st := h.failover.FailoverStatus()
+	st.FallbackError, st.Problem = h.redact(st.FallbackError), h.redact(st.Problem)
+	if st.LastSwitch != nil {
+		st.LastSwitch.Reason = h.redact(st.LastSwitch.Reason)
+	}
+	resp := dataResponse(st)
+	if len(raw) > 0 && h.failover.IsRunning() {
+		resp.Message = "сохранено, подействует со следующего подключения (wdtt reconnect)"
+	}
+	return resp
 }
 
 // ─── Логи ───
@@ -733,7 +804,7 @@ func (h *ServiceHost) stageUpdate(req control.Request) (string, updater.ReleaseI
 func (h *ServiceHost) handOver(version string) error {
 	h.connectMu.Lock()
 	defer h.connectMu.Unlock()
-	st := h.app.orch.Status()
+	st := h.failover.Status()
 	// Требуем туннель от новой версии, только если он работал у этой: без сети
 	// не поднялся бы ни у какой, и исправный релиз попал бы в карантин.
 	wasConnected := st.State == control.StateConnected
@@ -744,7 +815,7 @@ func (h *ServiceHost) handOver(version string) error {
 		}
 		return err
 	}
-	if !h.app.orch.Stop() {
+	if !h.failover.Stop() {
 		return giveUp(errStopTimeout)
 	}
 	if err := h.cfg.Tx.BeginSwitch(version, wasConnected, st.Profile); err != nil {

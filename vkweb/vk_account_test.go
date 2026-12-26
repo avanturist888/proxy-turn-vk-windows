@@ -16,6 +16,7 @@ import (
 	"github.com/wailsapp/go-webview2/pkg/edge"
 
 	"wg-turn-client/core"
+	"wg-turn-client/wdttcore/transport"
 )
 
 func TestIsVkLoggedIn(t *testing.T) {
@@ -124,7 +125,7 @@ func TestParseCallErrorMessage(t *testing.T) {
 	for _, code := range []int{951, 954, 9000, 9001, 9999} {
 		msg := fmt.Sprintf(`{"callerror":{"code":%d,"msg":"Call not found"}}`, code)
 		callErr, ok := parseCallErrorMessage(msg)
-		if !ok || callErr.Code != code || callErr.Message != "Call not found" {
+		if !ok || callErr.Code != code {
 			t.Fatalf("code %d: got %+v ok=%v", code, callErr, ok)
 		}
 		var err error = callErr
@@ -159,12 +160,8 @@ func TestVkAccountDeadFirstLinkFailsOverToSecond(t *testing.T) {
 	t.Cleanup(func() {
 		core.SetVkAuthMode(prevMode)
 		core.SetVkAccountCredsHandler(prevHandler)
-		core.InvalidateInjectedTurnCreds("deadlinkhash")
-		core.InvalidateInjectedTurnCreds("alivelinkhash")
 	})
 	core.SetVkAuthMode("account")
-	core.InvalidateInjectedTurnCreds("deadlinkhash")
-	core.InvalidateInjectedTurnCreds("alivelinkhash")
 
 	// Сообщения страницы, как их шлёт interceptorScript.
 	pageMessage := map[string]string{
@@ -188,14 +185,14 @@ func TestVkAccountDeadFirstLinkFailsOverToSecond(t *testing.T) {
 	// Путь ядра, которым идёт перебор хешей (acquireInitialCreds →
 	// fetchCredsWithHashFailover → GetCreds): мёртвая ссылка должна дать
 	// core.CallUnavailableError — именно по нему ядро переходит к следующему
-	// хешу (сам перебор проверяет core TestAcquireInitialCredsAccountDeadFirstLinkFailsOver).
+	// хешу (сам перебор проверяет transport TestAcquireInitialCredsAccountDeadFirstLinkFailsOver).
 	const streamID = 9_921
-	_, _, _, err := core.GetCreds(context.Background(), "deadlinkhash", streamID)
+	_, _, _, err := transport.GetCreds(context.Background(), "deadlinkhash", streamID, "account")
 	var dead *core.CallUnavailableError
 	if !errors.As(err, &dead) || dead.Code != 951 {
 		t.Fatalf("dead link must surface as CallUnavailableError 951, got %T %v", err, err)
 	}
-	u, p, urls, err := core.GetCreds(context.Background(), "alivelinkhash", streamID)
+	u, p, urls, err := transport.GetCreds(context.Background(), "alivelinkhash", streamID, "account")
 	if err != nil || u != "user" || p != "pass" || len(urls) != 1 || urls[0] != "192.0.2.1:3478" {
 		t.Fatalf("second link: u=%q urls=%v err=%v", u, urls, err)
 	}

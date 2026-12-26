@@ -3,6 +3,7 @@
 package control
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -36,6 +37,40 @@ func dialService(path string, timeout time.Duration) (pipeConn, error) {
 			_ = windows.CloseHandle(h)
 			return nil, err
 		}
+	}
+	return newPipeConn(h, path)
+}
+
+// ownPipeSID — чей канал считается своим; подменяется в тестах.
+var ownPipeSID = func() (*windows.SID, error) {
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, fmt.Errorf("token user: %w", err)
+	}
+	return u.User.Sid, nil
+}
+
+func dialOwn(path string, timeout time.Duration) (pipeConn, error) {
+	want, err := ownPipeSID()
+	if err != nil {
+		return nil, err
+	}
+	h, err := openPipe(path, timeout)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		// Своя программа сразу открывает следующий экземпляр; всё время занят
+		// только канал, который кто-то держит нарочно.
+		return nil, fmt.Errorf("%w: канал всё время занят", ErrNotService)
+	}
+	if err != nil {
+		return nil, err
+	}
+	owner, err := pipeOwner(h)
+	if err == nil && !owner.Equals(want) {
+		err = ErrNotService
+	}
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
 	}
 	return newPipeConn(h, path)
 }
@@ -76,18 +111,26 @@ func newPipeConn(h windows.Handle, path string) (pipeConn, error) {
 // checkPipeOwner — ErrNotService, если канал создал не want. Процесс без прав
 // не может назначить владельцем объекта SYSTEM.
 func checkPipeOwner(h windows.Handle, want windows.WELL_KNOWN_SID_TYPE) error {
-	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	owner, err := pipeOwner(h)
 	if err != nil {
-		return fmt.Errorf("владелец канала: %w", err)
-	}
-	owner, _, err := sd.Owner()
-	if err != nil {
-		return fmt.Errorf("владелец канала: %w", err)
+		return err
 	}
 	if !owner.IsWellKnown(want) {
 		return ErrNotService
 	}
 	return nil
+}
+
+func pipeOwner(h windows.Handle) (*windows.SID, error) {
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return nil, fmt.Errorf("владелец канала: %w", err)
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return nil, fmt.Errorf("владелец канала: %w", err)
+	}
+	return owner, nil
 }
 
 // ListenOptions — параметры канала.

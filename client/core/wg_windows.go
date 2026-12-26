@@ -1012,8 +1012,13 @@ func getInterfaceGateway(ifaceName string) string {
 
 // addHostRoute добавляет маршрут /32 для targetIP через указанный интерфейс и шлюз.
 func addHostRoute(iface, gateway, targetIP string) error {
-	_ = runNetsh("interface", "ipv4", "delete", "route", targetIP+"/32", iface, "store=active")
-	return runNetsh("interface", "ipv4", "add", "route", targetIP+"/32", iface, gateway, "metric=0", "store=active")
+	undo := journalRouteAdd(targetIP, gateway)
+	_ = runNetshFn("interface", "ipv4", "delete", "route", targetIP+"/32", iface, "store=active")
+	err := runNetshFn("interface", "ipv4", "add", "route", targetIP+"/32", iface, gateway, "metric=0", "store=active")
+	if err != nil {
+		undo()
+	}
+	return err
 }
 
 func runNetsh(args ...string) error {
@@ -1050,12 +1055,21 @@ func runNetsh(args ...string) error {
 //
 // Возвращает true если маршрут успешно добавлен.
 func runRouteAdd(cidr, gateway string) bool {
-	cmd := hiddenCmd("route", "add", cidr, gateway, "metric", "1")
-	if out, err := cmd.CombinedOutput(); err != nil {
+	undo := func() {}
+	if ip, ok := hostRouteIP(cidr); ok {
+		undo = journalRouteAdd(ip, gateway)
+	}
+	if out, err := routeExeAddFn(cidr, gateway); err != nil {
 		log.Printf("[EXCL] route add %s via %s: %v — %s", cidr, gateway, err, strings.TrimSpace(string(out)))
+		undo()
 		return false
 	}
 	return true
+}
+
+// routeExeAddFn подменяется в тестах, чтобы не трогать живую таблицу маршрутов.
+var routeExeAddFn = func(cidr, gateway string) ([]byte, error) {
+	return hiddenCmd("route", "add", cidr, gateway, "metric", "1").CombinedOutput()
 }
 
 func ensureWintunDLL() error {

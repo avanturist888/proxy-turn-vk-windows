@@ -47,6 +47,8 @@ type eventHub struct {
 type authWait struct {
 	req    control.AuthRequest
 	result chan control.AuthResult
+	// onInteractive — окно показало запрос пользователю (nil — знать незачем).
+	onInteractive func()
 }
 
 func newEventHub(redact func(string) string) *eventHub {
@@ -136,9 +138,9 @@ func (h *eventHub) poll(since int64, wait time.Duration) *control.EventBatch {
 }
 
 // ask передаёт запрос открытому окну и ждёт ответа.
-func (h *eventHub) ask(ctx context.Context, req control.AuthRequest) (control.AuthResult, error) {
+func (h *eventHub) ask(ctx context.Context, req control.AuthRequest, onInteractive func()) (control.AuthResult, error) {
 	req.ID = uuid.NewString()
-	w := &authWait{req: req, result: make(chan control.AuthResult, 1)}
+	w := &authWait{req: req, result: make(chan control.AuthResult, 1), onInteractive: onInteractive}
 	h.mu.Lock()
 	if h.waiters == 0 && time.Since(h.lastPoll) > uiPresence {
 		h.mu.Unlock()
@@ -158,7 +160,7 @@ func (h *eventHub) ask(ctx context.Context, req control.AuthRequest) (control.Au
 		case r.Cancelled:
 			return r, core.ErrVkAccountAuthCancelled
 		case r.DeadCode != 0:
-			return r, &core.CallUnavailableError{Code: r.DeadCode, Message: "call unavailable"}
+			return r, &core.CallUnavailableError{Code: r.DeadCode}
 		case r.Error != "":
 			return r, errors.New(r.Error)
 		}
@@ -179,6 +181,26 @@ func (h *eventHub) dropLocked(id string) *authWait {
 	return nil
 }
 
+// interactive — окно сообщило, что запрос id ждёт пользователя; false — такого
+// запроса нет.
+func (h *eventHub) interactive(id string) bool {
+	h.mu.Lock()
+	var found *authWait
+	for _, w := range h.auth {
+		if w.req.ID == id {
+			found = w
+		}
+	}
+	h.mu.Unlock()
+	if found == nil {
+		return false
+	}
+	if found.onInteractive != nil {
+		found.onInteractive()
+	}
+	return true
+}
+
 // submit принимает ответ окна; false — такого запроса нет (уже отвечен,
 // отменён или истёк).
 func (h *eventHub) submit(r control.AuthResult) bool {
@@ -195,12 +217,12 @@ func (h *eventHub) submit(r control.AuthResult) bool {
 // SolveCaptcha, FetchTurnCreds, Login, CancelLogin — AuthUI службы.
 func (h *eventHub) SolveCaptcha(mode, redirectURI, sessionToken string) (string, error) {
 	timeout := 40 * time.Second // не меньше предела ядра и окна для этого режима
-	if mode == "manual" || mode == "selected" {
+	if manualCaptcha(mode) {
 		timeout = 125 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	r, err := h.ask(ctx, control.AuthRequest{Kind: control.AuthCaptcha, Mode: mode, RedirectURI: redirectURI, SessionToken: sessionToken})
+	r, err := h.ask(ctx, control.AuthRequest{Kind: control.AuthCaptcha, Mode: mode, RedirectURI: redirectURI, SessionToken: sessionToken}, nil)
 	if err != nil {
 		return "", err
 	}
@@ -210,8 +232,14 @@ func (h *eventHub) SolveCaptcha(mode, redirectURI, sessionToken string) (string,
 	return r.Token, nil
 }
 
-func (h *eventHub) FetchTurnCreds(ctx, _ context.Context, hash string, _ func()) (string, string, []string, error) {
-	r, err := h.ask(ctx, control.AuthRequest{Kind: control.AuthTurnCreds, Link: hash})
+func (h *eventHub) FetchTurnCreds(ctx, _ context.Context, hash string, onInteractive func()) (string, string, []string, error) {
+	quiet := !core.InteractionAllowed(ctx)
+	if quiet || onInteractive == nil {
+		onInteractive = nil
+	} else {
+		onInteractive = sync.OnceFunc(onInteractive)
+	}
+	r, err := h.ask(ctx, control.AuthRequest{Kind: control.AuthTurnCreds, Link: hash, Quiet: quiet}, onInteractive)
 	if err != nil {
 		return "", "", nil, err
 	}

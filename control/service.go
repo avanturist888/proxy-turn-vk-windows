@@ -24,6 +24,9 @@ const (
 	CmdApplyUpdate = "apply-update"
 	// CmdSubmitAuth — результат капчи или входа VK, полученный в окне (Auth).
 	CmdSubmitAuth = "submit-auth"
+	// CmdAuthInteractive — окно показало запрос Auth.ID пользователю. Отдельная
+	// команда, а не поле ответа: прежняя служба приняла бы его за сам ответ.
+	CmdAuthInteractive = "auth-interactive"
 	// CmdEvents — события для окна после Since; ждёт новых до WaitMs.
 	CmdEvents = "events"
 	// CmdProfiles — профили без секретов (Data: имя → профиль).
@@ -39,7 +42,74 @@ const (
 	CmdExclusions = "exclusions"
 	// CmdLogs — последние Lines строк лога службы (Data: LogTail).
 	CmdLogs = "logs"
+	// CmdFailover — запасные серверы и резервный носитель: с Params
+	// (FailoverConfig) — изменить; ответ в Data (FailoverStatus).
+	CmdFailover = "failover"
+	// CmdConfigStatus — принятый подписанный конфиг (Data: RemoteConfigStatus).
+	CmdConfigStatus = "config-status"
+	// CmdConfigApply — проверить и применить подписанный конфиг (Params —
+	// содержимое файла как есть).
+	CmdConfigApply = "config-apply"
 )
+
+// Носители связи.
+const (
+	CarrierVK     = "vk"
+	CarrierOlcRTC = "olcrtc"
+)
+
+// FailoverConfig — настройки переключения. nil — не менять.
+type FailoverConfig struct {
+	// Entries — запасные серверы (имена профилей) по порядку предпочтения.
+	Entries *[]string `json:"entries,omitempty"`
+	// Fallback — разрешить резервный носитель olcRTC, когда не работает ни
+	// один сервер через VK. Где лежит его программа, решает служба.
+	Fallback *bool `json:"fallback,omitempty"`
+}
+
+// FailoverStatus — ответ failover.
+type FailoverStatus struct {
+	Entries  []string `json:"entries"`
+	Fallback bool     `json:"fallback"`
+	// FallbackError — почему резервный носитель сейчас недоступен.
+	FallbackError string `json:"fallbackError,omitempty"`
+
+	// Running — подключением управляет переключатель (есть запасные серверы
+	// или резервный носитель).
+	Running bool   `json:"running"`
+	Carrier string `json:"carrier,omitempty"` // активный носитель
+	Entry   string `json:"entry,omitempty"`   // активный сервер VK
+	Healthy bool   `json:"healthy"`
+	Problem string `json:"problem,omitempty"`
+
+	LastSwitch *FailoverEvent `json:"lastSwitch,omitempty"`
+}
+
+// FailoverEvent — переход между серверами или носителями.
+type FailoverEvent struct {
+	At     string `json:"at"` // RFC3339
+	From   string `json:"from,omitempty"`
+	To     string `json:"to"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// RemoteConfigStatus — ответ config-status и config-apply. Секретов в нём нет.
+type RemoteConfigStatus struct {
+	Enabled     bool     `json:"enabled"` // задан хотя бы один доверенный ключ
+	TrustedKeys []string `json:"trustedKeys,omitempty"`
+	// DevicePublicKey — кому шифровать секреты в конфиге для этой машины.
+	DevicePublicKey string `json:"devicePublicKey,omitempty"`
+
+	Seq       uint64   `json:"seq,omitempty"`
+	IssuedAt  string   `json:"issuedAt,omitempty"`
+	ExpiresAt string   `json:"expiresAt,omitempty"`
+	Expired   bool     `json:"expired,omitempty"`
+	Applied   bool     `json:"applied,omitempty"`
+	Entries   []string `json:"entries,omitempty"`
+	// Skipped — серверы без пароля: ни в конфиге, ни на этой машине его нет.
+	Skipped []string `json:"skipped,omitempty"`
+	Problem string   `json:"problem,omitempty"`
+}
 
 // ServiceInfo — ответ ping-service.
 type ServiceInfo struct {
@@ -79,6 +149,8 @@ type AuthRequest struct {
 	SessionToken string `json:"sessionToken,omitempty"`
 	// Креды аккаунта VK.
 	Link string `json:"link,omitempty"`
+	// Quiet — фоновая проверка: окно входа не показывать.
+	Quiet bool `json:"quiet,omitempty"`
 }
 
 // AuthResult — ответ окна на AuthRequest с тем же ID.
@@ -128,7 +200,7 @@ func customPipe() bool { return os.Getenv("WDTT_PIPE") != "" }
 // занять имя канала раньше службы и получить пароли профилей и токены VK.
 // Для канала, заданного через WDTT_PIPE, владелец не проверяется.
 func CallService(req Request, timeout time.Duration) (Response, error) {
-	return call(req, timeout, dialService)
+	return call(PipeName(), req, timeout, dialService)
 }
 
 // PingService спрашивает службу. ErrNotRunning — канала нет, ErrNotService —

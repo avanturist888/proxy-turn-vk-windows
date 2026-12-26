@@ -78,6 +78,28 @@ func TestMigrateDropsHostileContent(t *testing.T) {
 	}
 }
 
+// Адрес с зоной IPv6 указывает на конкретный адаптер машины: клиенту без прав
+// такое не разрешено.
+func TestAddressZonesAreRejected(t *testing.T) {
+	for what, p := range map[string]ProfileData{
+		"сервер":   {PeerAddr: "[fe80::1%eth0]:3478"},
+		"TURN":     {PeerAddr: "192.0.2.1:3478", TurnHost: "fe80::1%eth0"},
+		"локально": {PeerAddr: "192.0.2.1:3478", Listen: "[::1%eth0]:9000"},
+	} {
+		if err := validateProfile(&p); err == nil {
+			t.Errorf("%s: принят адрес с зоной", what)
+		}
+	}
+	for dns, ok := range map[string]bool{
+		"fe80::1%eth0": false, "[fe80::1%eth0]:53": false, "dns": false,
+		"2001:db8::53": true, "[2001:db8::53]:53": true, "192.0.2.53": true, "192.0.2.53:53": true,
+	} {
+		if err := validateParams(&ConnectParams{Profile: "alpha", DNSUpstream: []string{dns}}); (err == nil) != ok {
+			t.Errorf("DNS %s: %v", dns, err)
+		}
+	}
+}
+
 func TestMigrateRejectsHostileProfile(t *testing.T) {
 	for what, content := range map[string]string{
 		"слушать наружу": `{"peer":"192.0.2.1:3478","listen":"0.0.0.0:0"}`,

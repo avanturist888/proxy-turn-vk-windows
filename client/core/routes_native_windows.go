@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/netip"
 	"runtime"
+	"slices"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -158,8 +159,19 @@ func runRouteDeleteBatchVia(cidrs []string, gateway string) {
 	if len(cidrs) == 0 {
 		return
 	}
-	for _, t := range deleteRoutesNative(cidrs, gateway) {
+	failed := deleteRoutesNative(cidrs, gateway)
+	for _, t := range failed {
 		routeExeDeleteFn(t.cidr, t.gateway)
+	}
+	for _, cidr := range cidrs {
+		if ip, ok := hostRouteIP(cidr); ok {
+			// route.exe об отказе не сообщает: такие маршруты остаются в журнале.
+			journalRouteRemoved(ip, gateway, func(gw string) bool {
+				return slices.ContainsFunc(failed, func(t routeDeleteTarget) bool {
+					return t.cidr == cidr && (t.gateway == "" || t.gateway == gw)
+				})
+			})
+		}
 	}
 }
 

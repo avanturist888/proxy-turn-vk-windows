@@ -37,8 +37,8 @@ func validPort(s string) bool {
 }
 
 func validHost(s string) bool {
-	if _, err := netip.ParseAddr(s); err == nil {
-		return true
+	if a, err := netip.ParseAddr(s); err == nil {
+		return a.Zone() == ""
 	}
 	return hostRe.MatchString(s)
 }
@@ -58,7 +58,7 @@ func validateProfile(p *ProfileData) error {
 	}
 	if p.Listen != "" {
 		ap, err := netip.ParseAddrPort(p.Listen)
-		if err != nil || !ap.Addr().IsLoopback() {
+		if err != nil || !ap.Addr().IsLoopback() || ap.Addr().Zone() != "" {
 			return errors.New("локальный адрес: нужен 127.0.0.1:порт")
 		}
 	}
@@ -123,10 +123,13 @@ func validateParams(p *ConnectParams) error {
 		return errors.New("слишком много DNS-серверов")
 	}
 	for _, d := range p.DNSUpstream {
-		if _, err := netip.ParseAddr(d); err == nil {
-			continue
+		addr, err := netip.ParseAddr(d)
+		if err != nil {
+			var ap netip.AddrPort
+			ap, err = netip.ParseAddrPort(d)
+			addr = ap.Addr()
 		}
-		if _, err := netip.ParseAddrPort(d); err != nil {
+		if err != nil || addr.Zone() != "" {
 			return fmt.Errorf("недопустимый DNS-сервер %q", d)
 		}
 	}

@@ -100,6 +100,9 @@ type Options struct {
 	// AllowUnsignedUpdates разрешает обновления без подписи Authenticode
 	// (проверка SHA-256 остаётся). Испорченная подпись отвергается всегда.
 	AllowUnsignedUpdates bool `json:"allow_unsigned_updates,omitempty"`
+	// RemoteConfigKeys — дополнительные к встроенным публичные ключи Ed25519
+	// (base64), подписи которых служба доверяет удалённый конфиг.
+	RemoteConfigKeys []string `json:"remote_config_keys,omitempty"`
 }
 
 // LoadOptions читает service.json; нет файла — значения по умолчанию.

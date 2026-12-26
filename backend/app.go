@@ -32,6 +32,7 @@ type App struct {
 	ctx         context.Context
 	store       *Store
 	orch        *Orchestrator // nil в тонком режиме
+	failover    *failoverController // только в службе
 	svc         *serviceClient // служба, если окно работает через неё
 	trayEnabled atomic.Bool
 	trayIcon    []byte
@@ -80,6 +81,32 @@ func (a *App) ensureDNSLock(wait time.Duration) error {
 	}
 	a.unlockDNS = unlock
 	return nil
+}
+
+// releaseDNSLock отдаёт право менять DNS.
+func (a *App) releaseDNSLock() {
+	a.dnsLockMu.Lock()
+	unlock := a.unlockDNS
+	a.unlockDNS = nil
+	a.dnsLockMu.Unlock()
+	if unlock != nil {
+		unlock()
+	}
+}
+
+// tunnelOps — подключение, которым управляют команды.
+type tunnelOps interface {
+	SwitchTo(name string) error
+	Stop() bool
+	IsRunning() bool
+	Status() control.Status
+}
+
+func (a *App) tunnel() tunnelOps {
+	if a.failover != nil {
+		return a.failover
+	}
+	return a.orch
 }
 
 func NewApp(trayIcon []byte) *App {
@@ -152,7 +179,7 @@ func (a *App) applyTunnelSettings(st AppSettings) {
 	core.SetVkAuthMode(st.VkAuthMode)
 	core.SetAccountWorkersPerHash(st.AccountWorkersPerHash)
 	core.SetObfsMode(st.ObfsMode)
-	core.SetTeamsCacheFile(filepath.Join(a.store.configDir, "teams_creds.json"))
+	core.SetTokenDir(a.store.configDir)
 }
 
 // onTrayUpdate вызывается Orchestrator при обновлении статистики.
@@ -458,11 +485,7 @@ func (a *App) GetVkAuthStatus() map[string]interface{} {
 		"active": mode == "account",
 	}
 	if mode == "account" {
-		count := 0
-		for range core.CountInjectedCreds() {
-			count++
-		}
-		result["cachedHashes"] = count
+		result["cachedHashes"] = core.CountInjectedCreds()
 	}
 	return result
 }
