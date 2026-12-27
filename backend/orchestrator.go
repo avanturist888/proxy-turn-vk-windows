@@ -1273,10 +1273,11 @@ func (o *Orchestrator) stopCurrent() bool {
 // finishTeardown снимает WireGuard (или дожидается уже идущего снятия).
 // Возвращает false, если timeout сработал раньше.
 func finishTeardown(timeout <-chan time.Time) bool {
+	fn := teardownWGFn
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		teardownWGFn()
+		fn()
 	}()
 	select {
 	case <-done:

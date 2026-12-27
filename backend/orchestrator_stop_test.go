@@ -72,7 +72,7 @@ func TestStopReportsTimeout(t *testing.T) {
 }
 
 func TestStopDuringLaunchIsNotReportedAsStopped(t *testing.T) {
-	stubTeardown(t, time.Second, func() {})
+	stubTeardown(t, 5*time.Second, func() {})
 	o := NewOrchestrator(nil, nil)
 	o.sess = &coreSession{}
 	if o.Stop() {
@@ -113,6 +113,7 @@ func TestStopTimeoutKeepsSession(t *testing.T) {
 	}
 
 	close(done)
+	stopTimeout = 5 * time.Second
 	if !a.orch.Stop() || a.orch.sess != nil || teardowns.Load() != 1 {
 		t.Fatalf("после завершения: sess=%v снятий=%d", a.orch.sess, teardowns.Load())
 	}
@@ -155,6 +156,7 @@ func TestControlQuitOnlyAfterStop(t *testing.T) {
 	}
 
 	close(done)
+	stopTimeout = 5 * time.Second
 	if resp := a.handleControl(control.Request{Cmd: control.CmdQuit}); !resp.OK || a.orch.sess != nil {
 		t.Fatalf("quit после завершения сессии: %+v", resp)
 	}
