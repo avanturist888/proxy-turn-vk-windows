@@ -245,7 +245,7 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 		ifaceName:   actualName,
 		gateway:     origGateway,
 		iface:       origIface,
-		turnRoutes:  make(map[string]bool),
+		turnRoutes:  make(map[string]turnRoute),
 		turnIface:   origIface,
 		dnsOverride: len(customDNS) > 0,
 	}
@@ -1010,15 +1010,42 @@ func getInterfaceGateway(ifaceName string) string {
 	return ""
 }
 
-// addHostRoute добавляет маршрут /32 для targetIP через указанный интерфейс и шлюз.
-func addHostRoute(iface, gateway, targetIP string) error {
-	undo := journalRouteAdd(targetIP, gateway)
-	_ = runNetshFn("interface", "ipv4", "delete", "route", targetIP+"/32", iface, "store=active")
-	err := runNetshFn("interface", "ipv4", "add", "route", targetIP+"/32", iface, gateway, "metric=0", "store=active")
+// addHostRoute добавляет маршрут /32 для targetIP через указанный интерфейс и
+// шлюз вместо прежнего на том же интерфейсе. netsh — запасной путь.
+// created=false без ошибки — такой маршрут уже стоял, удалять его нельзя.
+func addHostRoute(iface, gateway, targetIP string) (created bool, err error) {
+	via, nativeErr := routesViaIface(iface, gateway)
+	host, err := parseRouteDst(targetIP + "/32")
 	if err != nil {
-		undo()
+		return false, err
 	}
-	return err
+	present := via.has(host)
+	undo := journalRouteAdd(targetIP, gateway, present)
+	if nativeErr == nil {
+		created, nativeErr = addHostRouteNative(via, host)
+	}
+	if nativeErr == nil {
+		if !created {
+			undo()
+		}
+		return created, nil
+	}
+	if present {
+		undo()
+		return false, nil
+	}
+	log.Printf("[ROUTE] Маршрут %s/32 через %s: добавляю через netsh: %v", targetIP, gateway, nativeErr)
+	for _, staleGW := range ownRouteGateways(host, via.luid, via.gw) {
+		if err := runNetshFn("interface", "ipv4", "delete", "route", targetIP+"/32", iface, staleGW.String(), "store=active"); err == nil {
+			dropOwnRoute(host, staleGW, via.luid)
+		}
+	}
+	if err := runNetshFn("interface", "ipv4", "add", "route", targetIP+"/32", iface, gateway, "metric=0", "store=active"); err != nil {
+		undo()
+		return false, err
+	}
+	noteOwnRoute(host, via.gw, via.luid)
+	return true, nil
 }
 
 func runNetsh(args ...string) error {
@@ -1047,24 +1074,55 @@ func runNetsh(args ...string) error {
 	return lastErr
 }
 
-// runRouteAdd добавляет статический маршрут через указанный шлюз.
-// Использует route.exe вместо netsh, потому что:
+// runRouteAddBatch добавляет статические маршруты через указанный шлюз и
+// возвращает те, что создал: только их вызывающий вправе потом удалить. Уже
+// стоявший маршрут — не ошибка, но и не наш. Обычный путь — внутри процесса.
+// Запасной — route.exe, а не netsh, потому что:
 //   - не требует повышения прав при наличии admin manifest
 //   - работает одинаково и на старых, и на новых Windows
 //   - не падает на длинных route-таблицах
-//
-// Возвращает true если маршрут успешно добавлен.
+func runRouteAddBatch(cidrs []string, gateway string) (created []string) {
+	if len(cidrs) == 0 {
+		return nil
+	}
+	via, viaErr := routesVia(gateway)
+	if viaErr != nil {
+		log.Printf("[ROUTE] Добавляю маршруты через route.exe: %v", viaErr)
+	}
+	for _, cidr := range cidrs {
+		dst, err := parseRouteDst(cidr)
+		present := err == nil && via.has(dst)
+		undo := func() {}
+		if ip, ok := hostRouteIP(cidr); ok {
+			undo = journalRouteAdd(ip, gateway, present)
+		}
+		added := false
+		if err == nil && viaErr == nil {
+			added, err = createStaticRoute(dst, via.gw, via.luid, 1)
+		}
+		if (err != nil || viaErr != nil) && !present {
+			if err != nil {
+				log.Printf("[ROUTE] Не удалось добавить маршрут %s через %s, повторяю через route.exe: %v", cidr, gateway, err)
+			}
+			out, exeErr := routeExeAddFn(cidr, gateway)
+			if added = exeErr == nil; added {
+				noteOwnRoute(dst, via.gw, 0)
+			} else {
+				log.Printf("[EXCL] route add %s via %s: %v — %s", cidr, gateway, exeErr, strings.TrimSpace(string(out)))
+			}
+		}
+		if !added {
+			undo()
+			continue
+		}
+		created = append(created, cidr)
+	}
+	return created
+}
+
+// runRouteAdd — runRouteAddBatch для одного маршрута; true — он создан.
 func runRouteAdd(cidr, gateway string) bool {
-	undo := func() {}
-	if ip, ok := hostRouteIP(cidr); ok {
-		undo = journalRouteAdd(ip, gateway)
-	}
-	if out, err := routeExeAddFn(cidr, gateway); err != nil {
-		log.Printf("[EXCL] route add %s via %s: %v — %s", cidr, gateway, err, strings.TrimSpace(string(out)))
-		undo()
-		return false
-	}
-	return true
+	return len(runRouteAddBatch([]string{cidr}, gateway)) == 1
 }
 
 // routeExeAddFn подменяется в тестах, чтобы не трогать живую таблицу маршрутов.

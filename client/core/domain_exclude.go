@@ -1,14 +1,17 @@
 package core
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -192,7 +195,8 @@ type domainExcluder struct {
 	patterns []string // все паттерны (включая wildcards)
 	// resolved: domain → []net.IP (кэш резолвов, для точных и wildcard-поддоменов)
 	resolved map[string][]net.IP
-	// ip → pattern (для teardown: какой маршрут какой паттерн добавил)
+	// ip → pattern: маршруты через gateway, которые создали мы. Стоявшие до нас
+	// (в том числе к TURN) сюда не входят, и удалять их нельзя.
 	routeToPattern map[string]string
 	// pattern → set of IP strings (wildcard: какие IPs зарезолвлены для этого паттерна)
 	wildcardIPs map[string]map[string]bool
@@ -205,6 +209,9 @@ type domainExcluder struct {
 	stopped bool // под mu: после Stop новые маршруты не добавляются
 	stopCh  chan struct{}
 	doneCh  chan struct{}
+	// ctx прерывает идущие DNS-запросы; отменяется в Stop.
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 func newDomainExcluder(patterns []string, gateway, iface string, dnsServers []string, sourceIP string) *domainExcluder {
@@ -220,6 +227,7 @@ func newDomainExcluder(patterns []string, gateway, iface string, dnsServers []st
 		}
 		normalized = append(normalized, p)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &domainExcluder{
 		patterns:       normalized,
 		resolved:       make(map[string][]net.IP),
@@ -231,6 +239,8 @@ func newDomainExcluder(patterns []string, gateway, iface string, dnsServers []st
 		sourceIP:       sourceIP,
 		stopCh:         make(chan struct{}),
 		doneCh:         make(chan struct{}),
+		ctx:            ctx,
+		cancel:         cancel,
 	}
 }
 
@@ -242,25 +252,44 @@ func (de *domainExcluder) SetGateway(gateway, iface string) {
 	if de.stopped || (de.gateway == gateway && de.iface == iface) {
 		return
 	}
+	previous := de.routeToPattern
+	releaseRoutes(de.routeCIDRsLocked(), de.gateway)
+	de.routeToPattern = make(map[string]string)
 	de.gateway, de.iface = gateway, iface
-	if gateway == "" {
-		return
-	}
-	routeDeleteBatchFn(de.routeCIDRsLocked())
-	moved := 0
-	for ipStr := range de.routeToPattern {
-		if routeAddFn(ipStr+"/32", gateway) {
-			moved++
-		} else {
-			delete(de.routeToPattern, ipStr)
-		}
-	}
-	if moved > 0 {
-		log.Printf("[DOMEXCL] Маршруты переставлены на шлюз %s (%s): %d", gateway, iface, moved)
+	if created := de.addMissingRoutesLocked(previous); created > 0 {
+		log.Printf("[DOMEXCL] Маршруты переставлены на шлюз %s (%s): %d", gateway, iface, created)
 	}
 }
 
-// routeCIDRsLocked — /32 всех добавленных маршрутов. Вызывать под de.mu.
+// addMissingRoutesLocked создаёт маршруты к адресам из extra (ip → pattern) и ко
+// всем известным адресам доменов, кроме уже созданных нами. Так возвращаются и
+// маршруты, которые раньше держал кто-то другой. Вызывать под de.mu.
+func (de *domainExcluder) addMissingRoutesLocked(extra map[string]string) (created int) {
+	missing := make(map[string]string)
+	for ip, pattern := range extra {
+		missing[ip+"/32"] = pattern
+	}
+	for domain, ips := range de.resolved {
+		for _, ip := range ips {
+			if s := normalizeIP(ip); s != "" && missing[s+"/32"] == "" {
+				missing[s+"/32"] = de.matchingPatternLocked(domain)
+			}
+		}
+	}
+	for ip := range de.routeToPattern {
+		delete(missing, ip+"/32")
+	}
+	if len(missing) == 0 || de.gateway == "" {
+		return 0
+	}
+	for _, cidr := range routeAddBatchFn(slices.Sorted(maps.Keys(missing)), de.gateway) {
+		de.routeToPattern[strings.TrimSuffix(cidr, "/32")] = missing[cidr]
+		created++
+	}
+	return created
+}
+
+// routeCIDRsLocked — /32 всех созданных нами маршрутов. Вызывать под de.mu.
 func (de *domainExcluder) routeCIDRsLocked() []string {
 	cidrs := make([]string, 0, len(de.routeToPattern))
 	for ip := range de.routeToPattern {
@@ -269,8 +298,9 @@ func (de *domainExcluder) routeCIDRsLocked() []string {
 	return cidrs
 }
 
-// Start запускает периодический refresh (каждые 5 минут) для точных доменов.
-// Wildcard-паттерны обрабатываются on-demand при DNS-запросах.
+// Start запускает фоновый refresh точных доменов: сразу и затем каждые 5 минут.
+// Сам не ждёт: подъём туннеля не должен зависеть от ответов DNS, а до конца
+// первого прохода домены, как и wildcard-паттерны, обрабатываются on-demand.
 func (de *domainExcluder) Start() {
 	if len(de.patterns) == 0 {
 		close(de.doneCh)
@@ -286,10 +316,6 @@ func (de *domainExcluder) Start() {
 
 	log.Printf("[DOMEXCL] Запущен: %d паттернов (%d точных + %d wildcard), gateway=%s, DNS=%v",
 		len(de.patterns), exactCount, len(de.patterns)-exactCount, de.gateway, de.dnsServers)
-
-	if exactCount > 0 {
-		de.refreshExact()
-	}
 
 	go de.loop()
 }
@@ -307,14 +333,15 @@ func (de *domainExcluder) Stop() {
 		return
 	}
 	de.stopped = true
-	cidrs := de.routeCIDRsLocked()
+	cidrs, gateway := de.routeCIDRsLocked(), de.gateway
 	de.routeToPattern = make(map[string]string)
 	de.resolved = make(map[string][]net.IP)
 	de.wildcardIPs = make(map[string]map[string]bool)
 	de.mu.Unlock()
 
 	close(de.stopCh)
-	routeDeleteBatchFn(cidrs)
+	de.cancel() // иначе refresh дождался бы сроков DNS через мёртвый туннель
+	releaseRoutes(cidrs, gateway)
 	<-de.doneCh
 
 	log.Printf("[DOMEXCL] Остановлен, удалено %d /32 маршрутов", len(cidrs))
@@ -359,6 +386,10 @@ func (de *domainExcluder) MatchingPattern(hostname string) string {
 	}
 	de.mu.Lock()
 	defer de.mu.Unlock()
+	return de.matchingPatternLocked(hostname)
+}
+
+func (de *domainExcluder) matchingPatternLocked(hostname string) string {
 	for _, p := range de.patterns {
 		if MatchesDomain(p, hostname) {
 			return p
@@ -419,7 +450,7 @@ func (de *domainExcluder) resolveAndRoute(domain, pattern string) ([]net.IP, err
 		if de.isStopped() {
 			return nil, errDomainExcluderStopped
 		}
-		ips, err := resolveDomainAFn(domain, dns, de.sourceIP)
+		ips, err := resolveDomainAFn(de.ctx, domain, dns, de.sourceIP)
 		if err != nil {
 			lastErr = err
 			continue
@@ -430,6 +461,9 @@ func (de *domainExcluder) resolveAndRoute(domain, pattern string) ([]net.IP, err
 		}
 	}
 
+	if de.isStopped() { // прерванный запрос — не ошибка резолва
+		return nil, errDomainExcluderStopped
+	}
 	if len(allIPs) == 0 {
 		if lastErr != nil {
 			return nil, lastErr
@@ -472,7 +506,7 @@ func (de *domainExcluder) resolveAndRoute(domain, pattern string) ([]net.IP, err
 }
 
 // resolveDomainAFn подменяется в тестах, чтобы не ходить в сеть.
-var resolveDomainAFn = resolveDomainA
+var resolveDomainAFn = resolveDomainACtx
 
 var errDomainExcluderStopped = errors.New("исключения доменов остановлены")
 
@@ -521,17 +555,24 @@ func (de *domainExcluder) refreshExact() {
 				continue // IP всё ещё актуален
 			}
 			if de.routeToPattern[ipStr] == p {
-				routeDeleteBatchFn([]string{ipStr + "/32"})
+				releaseRoutes([]string{ipStr + "/32"}, de.gateway)
 				delete(de.routeToPattern, ipStr)
-				log.Printf("[DOMEXCL] Refresh %s: удалён устаревший маршрут %s/32", p, ipStr)
+				log.Printf("[DOMEXCL] Refresh %s: маршрут %s/32 больше не нужен", p, ipStr)
 			}
 		}
 		de.mu.Unlock()
+	}
+
+	de.mu.Lock()
+	defer de.mu.Unlock()
+	if !de.stopped {
+		de.addMissingRoutesLocked(nil)
 	}
 }
 
 func (de *domainExcluder) loop() {
 	defer close(de.doneCh)
+	de.refreshExact()
 	// TTL большинства DNS-записей = 300с (5 минут). Рефрешим каждые 5 минут,
 	// чтобы успеть подхватить смену IP до истечения кэша у приложений.
 	t := time.NewTicker(5 * time.Minute)
@@ -574,10 +615,15 @@ func nextDNSQueryID() uint16 {
 // Если задан sourceIP — биндит исходящий сокет на него, чтобы запрос пошёл
 // через оригинальный интерфейс (не через туннель).
 func resolveDomainA(domain, dnsServer, sourceIP string) ([]net.IP, error) {
-	return resolveDomainAAddr(domain, net.JoinHostPort(dnsServer, "53"), sourceIP, 2, 2500*time.Millisecond)
+	return resolveDomainACtx(context.Background(), domain, dnsServer, sourceIP)
 }
 
-func resolveDomainAAddr(domain, serverAddr, sourceIP string, attempts int, attemptTimeout time.Duration) ([]net.IP, error) {
+// resolveDomainACtx — resolveDomainA, который отмена ctx прерывает сразу.
+func resolveDomainACtx(ctx context.Context, domain, dnsServer, sourceIP string) ([]net.IP, error) {
+	return resolveDomainAAddr(ctx, domain, net.JoinHostPort(dnsServer, "53"), sourceIP, 2, 2500*time.Millisecond)
+}
+
+func resolveDomainAAddr(ctx context.Context, domain, serverAddr, sourceIP string, attempts int, attemptTimeout time.Duration) ([]net.IP, error) {
 	rAddr, err := net.ResolveUDPAddr("udp", serverAddr)
 	if err != nil {
 		return nil, err
@@ -597,6 +643,8 @@ func resolveDomainAAddr(domain, serverAddr, sourceIP string, attempts int, attem
 		return nil, fmt.Errorf("dial %s: %w", serverAddr, err)
 	}
 	defer conn.Close()
+	// Закрытый сокет сразу отпускает ожидание ответа.
+	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
 
 	// Минимальный DNS-запрос (A-запись, рекурсия) с ненулевым ID; один повтор
 	// UDP при таймауте чтения переживает разовую потерю пакета на Wi-Fi/роутере.
@@ -610,11 +658,17 @@ func resolveDomainAAddr(domain, serverAddr, sourceIP string, attempts int, attem
 	for attempt := 0; attempt < attempts; attempt++ {
 		_ = conn.SetDeadline(time.Now().Add(attemptTimeout))
 		if _, err := conn.Write(query); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, fmt.Errorf("write: %w", err)
 		}
 		for {
 			n, err := conn.Read(resp)
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				lastErr = fmt.Errorf("read: %w", err)
 				var ne net.Error
 				if errors.As(err, &ne) && ne.Timeout() {

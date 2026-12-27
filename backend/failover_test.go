@@ -340,6 +340,158 @@ func TestFailoverSlowColdStart(t *testing.T) {
 	}
 }
 
+// Туннель поднимается 8 с, как бывает в Windows. Сервер, ответивший на
+// проверки, успевает подключиться при возврате с резервного носителя, каким бы
+// по счёту он ни был.
+func TestFailoverReturnsWithSlowSetup(t *testing.T) {
+	for _, back := range []string{"a", "b"} {
+		t.Run(back, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newFailWorld(t)
+				w.setup = 8 * time.Second
+				run := w.start(w.olcrtc(), "a", "b")
+				w.await(run, "olcrtc", 20*time.Second)
+				w.set(func() { w.alive[back] = true })
+				t.Logf("возврат на VK: %s", w.await(run, back, 10*time.Minute))
+				time.Sleep(5 * time.Minute)
+				if !slices.Equal(w.history, []string{"olcrtc", back}) {
+					t.Errorf("возврат не с первого раза: %v", w.history)
+				}
+				w.stop(run)
+			})
+		})
+	}
+}
+
+// Первое подключение за 7 с при живом резерве обходится без него.
+func TestFailoverSlowSetupColdStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newFailWorld(t, "a", "b")
+		w.setup = 7 * time.Second
+		run := w.start(w.olcrtc(), "a", "b")
+		w.await(run, "a", 10*time.Second)
+		time.Sleep(time.Minute)
+		if !slices.Equal(w.history, []string{"a"}) {
+			t.Errorf("лишние переключения: %v", w.history)
+		}
+		w.stop(run)
+	})
+}
+
+// Сервер отказал сразу после подъёма туннеля: срок выходит на проверке выхода,
+// туннель снимается до запуска резервного носителя (два TUN ловит takeTUN).
+func TestFailoverExitProbeTimeoutLeavesNoTunnel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newFailWorld(t, "a")
+		time.AfterFunc(2*time.Second, func() { w.set(func() { w.alive["a"] = false }) })
+		run := w.start(w.olcrtc(), "a", "b")
+		w.await(run, "olcrtc", 25*time.Second)
+		if !slices.Equal(w.history, []string{"a", "olcrtc"}) {
+			t.Errorf("носители: %v", w.history)
+		}
+		w.stop(run)
+	})
+}
+
+// Худший случай запуска: туннель поднимался 8 с, выхода через него нет, и
+// снимается он не сразу. Резервный носитель всё равно включается быстрее чем за
+// 20 с и только после снятия туннеля (два TUN ловит takeTUN).
+func TestFailoverColdStartDeadExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newFailWorld(t, "a")
+		w.setup, w.teardown = 8*time.Second, 1200*time.Millisecond
+		deps := w.vkDeps("a")
+		deps.ExitProbe = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+		started := time.Now()
+		run, err := startFailoverRun("a", deps, w.olcrtc(), func() string { return "net" })
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.await(run, "olcrtc", 25*time.Second)
+		took := time.Since(started)
+		t.Logf("резервный носитель с запуска: %s", took)
+		if took >= 20*time.Second {
+			t.Errorf("переход занял %s, нужно меньше 20 с", took)
+		}
+		if !slices.Equal(w.history, []string{"a", "olcrtc"}) {
+			t.Errorf("носители: %v", w.history)
+		}
+		w.stop(run)
+	})
+}
+
+// Успешная проверка даёт длинный срок ровно одному запуску, а отказ, неготовый
+// ответ и остановка её отменяют.
+func TestVKProbeVerifiedOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newFailWorld(t, "a", "b")
+		deps := w.vkDeps("a", "b")
+		deps.HasFallback = true
+		var delay atomic.Int64 // за сколько отвечает сервер
+		ping := deps.Ping
+		deps.Ping = func(ctx context.Context, name string) error {
+			if err := pause(ctx, time.Duration(delay.Load())); err != nil {
+				return err
+			}
+			return ping(ctx, name)
+		}
+		deps.Network = &networkMonitor{current: func() string { return "net" }}
+		deps.Network.check()
+		c := newVKTurnCarrier(deps)
+		probe := func() {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			_ = c.Probe(ctx)
+		}
+		check := func(step string, want bool) {
+			t.Helper()
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.probeVerified != want {
+				t.Errorf("%s: probeVerified = %v", step, c.probeVerified)
+			}
+		}
+		start := func(verified bool, first, second time.Duration) {
+			t.Helper()
+			if err := c.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			c.mu.Lock()
+			if c.verified != verified || c.startLimit(0) != first || c.startLimit(1) != second {
+				t.Errorf("verified %v, сроки %s и %s", c.verified, c.startLimit(0), c.startLimit(1))
+			}
+			c.mu.Unlock()
+			check("после запуска", false)
+			if err := c.Stop(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		probe()
+		check("сервер ответил", true)
+		start(true, 20*time.Second, 5*time.Second)
+		start(false, 7500*time.Millisecond, 3500*time.Millisecond)
+
+		probe()
+		w.set(func() { w.alive["a"] = false })
+		probe()
+		check("сервер отказал", false)
+		probe()
+		check("ответил следующий", true)
+		delay.Store(int64(4 * time.Second))
+		probe()
+		check("ответа ещё нет", false)
+		delay.Store(0)
+		time.Sleep(5 * time.Second)
+		probe()
+		check("поздний ответ", true)
+		if err := c.Stop(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		check("после остановки", false)
+		time.Sleep(vkPingTimeout)
+	})
+}
+
 // Сервер стабильно отвечает дольше срока одной проверки: возврат на VK всё
 // равно происходит.
 func TestFailoverReturnsToSlowVK(t *testing.T) {

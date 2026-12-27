@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
@@ -48,8 +49,14 @@ type wgRuntime struct {
 	// activeWGMu и turnExcludeMu берутся лишь на время чтения или правки своих
 	// данных и отпускаются до turnMu.
 	turnMu     sync.Mutex
-	turnRoutes map[string]bool // TURN IP → /32 добавлен через текущий шлюз
-	turnClosed bool            // туннель снимается: маршруты больше не добавляются
+	turnRoutes map[string]turnRoute // TURN IP → стоящий /32
+	turnClosed bool                 // туннель снимается: маршруты больше не добавляются
+}
+
+type turnRoute struct {
+	gateway string
+	owned   bool // создан нами, а не стоял до нас: удалить при снятии
+	stale   bool // сеть сменилась: поставить заново
 }
 
 // addHostRouteFn подменяется в тестах, чтобы не трогать живую таблицу маршрутов.
@@ -226,27 +233,22 @@ func (rt *wgRuntime) switchGateway(gw, iface string) {
 	rt.gateway, rt.iface, rt.turnIface = gw, iface, iface
 	rt.mu.Unlock()
 
-	var stale map[string]bool
 	if routesIface != iface {
 		rt.removeTurnRoutes()
 	} else {
 		// Тот же интерфейс: addHostRoute сам удаляет старый /32 перед
-		// добавлением, отдельное удаление — лишние запуски netsh.
+		// добавлением. До замены маршрут остаётся в учёте, чтобы прерванную
+		// перестановку убрал teardown.
 		rt.turnMu.Lock()
-		stale = rt.turnRoutes
-		rt.turnRoutes = make(map[string]bool)
+		for ip, r := range rt.turnRoutes {
+			r.stale = true
+			rt.turnRoutes[ip] = r
+		}
 		rt.turnMu.Unlock()
 	}
 	rt.applyTurnRoutes()
 
 	if rt.stopping() {
-		// Прервали посреди перестановки — возвращаем старые /32 в учёт,
-		// чтобы teardown их удалил.
-		rt.turnMu.Lock()
-		for k := range stale {
-			rt.turnRoutes[k] = true
-		}
-		rt.turnMu.Unlock()
 		return
 	}
 	removeExcludeRoutes()
@@ -311,7 +313,8 @@ func (rt *wgRuntime) addTurnRoute(ip net.IP) bool {
 	key := ip.String()
 	rt.turnMu.Lock()
 	defer rt.turnMu.Unlock()
-	if rt.turnClosed || rt.stopping() || rt.turnRoutes[key] {
+	prev, known := rt.turnRoutes[key]
+	if rt.turnClosed || rt.stopping() || (known && !prev.stale) {
 		return false
 	}
 	// Шлюз читаем под turnMu: взятый раньше мог смениться, пока ждали.
@@ -321,15 +324,20 @@ func (rt *wgRuntime) addTurnRoute(ip net.IP) bool {
 	if gw == "" || iface == "" {
 		return false
 	}
-	if err := addHostRouteFn(iface, gw, key); err != nil {
+	created, err := addHostRouteFn(iface, gw, key)
+	if err != nil {
 		log.Printf("[WG] Не удалось добавить TURN-исключение %s: %v", key, err)
 		return false
 	}
-	rt.turnRoutes[key] = true
+	if prev.owned && prev.gateway != gw {
+		routeDeleteBatchFn([]string{key + "/32"}, prev.gateway)
+	}
+	// Наш маршрут мог пережить смену сети: тогда он «уже стоял», но всё ещё наш.
+	rt.turnRoutes[key] = turnRoute{gateway: gw, owned: created || (prev.owned && prev.gateway == gw)}
 	return true
 }
 
-// removeTurnRoutes удаляет ранее добавленные /32 TURN-маршруты.
+// removeTurnRoutes удаляет созданные нами /32 TURN-маршруты.
 func (rt *wgRuntime) removeTurnRoutes() {
 	rt.turnMu.Lock()
 	defer rt.turnMu.Unlock()
@@ -346,12 +354,43 @@ func (rt *wgRuntime) closeTurnRoutes() {
 }
 
 func (rt *wgRuntime) removeTurnRoutesLocked() {
-	cidrs := make([]string, 0, len(rt.turnRoutes))
-	for ip := range rt.turnRoutes {
-		cidrs = append(cidrs, ip+"/32")
+	byGateway := make(map[string][]string)
+	for ip, r := range rt.turnRoutes {
+		if r.owned {
+			byGateway[r.gateway] = append(byGateway[r.gateway], ip+"/32")
+		}
 	}
-	rt.turnRoutes = make(map[string]bool)
-	routeDeleteBatchFn(cidrs)
+	rt.turnRoutes = make(map[string]turnRoute)
+	for gateway, cidrs := range byGateway {
+		routeDeleteBatchFn(cidrs, gateway)
+	}
+}
+
+// releaseRoutes удаляет созданные нами маршруты, которые больше не нужны
+// исключениям доменов или порталу. Маршрут, на который полагается и TURN,
+// остаётся и переходит в его учёт. turnMu держится до конца удаления, чтобы
+// TURN не принял за стоящий маршрут, который сейчас исчезнет.
+func releaseRoutes(cidrs []string, gateway string) {
+	activeWGMu.Lock()
+	rt := activeWG
+	activeWGMu.Unlock()
+	if rt != nil {
+		rt.turnMu.Lock()
+		defer rt.turnMu.Unlock()
+		cidrs = slices.DeleteFunc(slices.Clone(cidrs), func(cidr string) bool {
+			ip, _ := hostRouteIP(cidr)
+			r, ok := rt.turnRoutes[ip]
+			if !ok || r.gateway != gateway {
+				return false
+			}
+			r.owned = true
+			rt.turnRoutes[ip] = r
+			return true
+		})
+	}
+	if len(cidrs) > 0 {
+		routeDeleteBatchFn(cidrs, gateway)
+	}
 }
 
 // applyTurnHostRoute вызывается из AddTurnExcludeIP: если туннель поднят или

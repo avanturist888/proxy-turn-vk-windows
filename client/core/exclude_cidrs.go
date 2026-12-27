@@ -39,17 +39,20 @@ var dnsExcludeIPs = []string{
 	"149.112.112.112", // Quad9 (вторичный)
 }
 
+// Добавление сообщает только о созданных маршрутах: стоявший до нас доступен,
+// но удалять его нельзя. Удаление — через тот шлюз, через который создавали.
 // Подменяются в тестах, чтобы не трогать живую таблицу маршрутов.
 var (
 	routeAddFn         = runRouteAdd
-	routeDeleteBatchFn = runRouteDeleteBatch
+	routeAddBatchFn    = runRouteAddBatch
+	routeDeleteBatchFn = runRouteDeleteBatchVia
 )
 
 // excludedRoutesMu защищает список уже добавленных маршрутов, чтобы teardown
 // удалил ровно то, что добавили, и не трогал ничего лишнего.
 var (
 	excludedRoutesMu sync.Mutex
-	excludedRoutes   []string // CIDR-ы, для которых мы добавили route
+	excludedRoutes   = map[string][]string{} // шлюз → CIDR-ы, маршруты к которым создали мы
 )
 
 // applyExcludeRoutes добавляет route-ы для VK CIDR через оригинальный шлюз,
@@ -73,30 +76,25 @@ func applyExcludeRoutes(gateway, ifaceName string) {
 	excludedRoutesMu.Lock()
 	defer excludedRoutesMu.Unlock()
 
-	addRoute := func(cidr string) {
-		if routeAddFn(cidr, gateway) {
-			excludedRoutes = append(excludedRoutes, cidr)
-		}
-	}
+	created := routeAddBatchFn(vkExcludeCIDRs, gateway)
+	excludedRoutes[gateway] = append(excludedRoutes[gateway], created...)
 
-	for _, cidr := range vkExcludeCIDRs {
-		addRoute(cidr)
-	}
-
-	log.Printf("[EXCL] Добавлено %d exclude-маршрутов через %s (DNS — через туннель)", len(excludedRoutes), gateway)
+	log.Printf("[EXCL] Добавлено %d exclude-маршрутов из %d через %s (DNS — через туннель)", len(created), len(vkExcludeCIDRs), gateway)
 }
 
 // removeExcludeRoutes удаляет все ранее добавленные exclude-маршруты.
 // Вызывается при teardown WG.
 func removeExcludeRoutes() {
 	excludedRoutesMu.Lock()
-	cidrs := excludedRoutes
-	excludedRoutes = nil
+	routes := excludedRoutes
+	excludedRoutes = map[string][]string{}
 	excludedRoutesMu.Unlock()
 
-	if len(cidrs) > 0 {
-		routeDeleteBatchFn(cidrs)
-		log.Printf("[EXCL] Удалено %d exclude-маршрутов", len(cidrs))
+	for gateway, cidrs := range routes {
+		if len(cidrs) > 0 {
+			routeDeleteBatchFn(cidrs, gateway)
+			log.Printf("[EXCL] Удалено %d exclude-маршрутов через %s", len(cidrs), gateway)
+		}
 	}
 }
 

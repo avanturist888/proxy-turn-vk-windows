@@ -56,17 +56,18 @@ func newTurnRouteTest(t *testing.T) (*wgRuntime, *hostRouteStub, *routeOps) {
 		setState()
 		addHostRouteFn = origAdd
 	})
-	addHostRouteFn = func(_, _, ip string) error {
+	addHostRouteFn = func(_, _, ip string) (bool, error) {
 		stub.mu.Lock()
 		stub.calls = append(stub.calls, ip)
 		fn := stub.fn
 		stub.mu.Unlock()
 		if fn != nil {
-			return fn(ip)
+			err := fn(ip)
+			return err == nil, err
 		}
-		return nil
+		return true, nil
 	}
-	rt := &wgRuntime{gateway: "192.0.2.1", iface: "test", turnIface: "test", turnRoutes: make(map[string]bool)}
+	rt := &wgRuntime{gateway: "192.0.2.1", iface: "test", turnIface: "test", turnRoutes: make(map[string]turnRoute)}
 	return rt, stub, ops
 }
 
@@ -87,7 +88,7 @@ func TestTurnExcludeDuringSetupInstallsRoute(t *testing.T) {
 			AddTurnExcludeIP(turnTestIP2)
 			rt.turnMu.Lock()
 			defer rt.turnMu.Unlock()
-			if !rt.turnRoutes[turnTestIP2] {
+			if _, ok := rt.turnRoutes[turnTestIP2]; !ok {
 				t.Error("AddTurnExcludeIP вернулся без маршрута")
 			}
 		}()
@@ -237,7 +238,7 @@ func TestTurnSocketOpensOnlyAfterRoute(t *testing.T) {
 	hooks.DialUDP = func(_ context.Context, address string) (net.Conn, error) {
 		ip, _, _ := net.SplitHostPort(address)
 		rt.turnMu.Lock()
-		installed := rt.turnRoutes[ip]
+		_, installed := rt.turnRoutes[ip]
 		rt.turnMu.Unlock()
 		if !installed {
 			t.Errorf("сокет к %s открывается раньше маршрута", ip)

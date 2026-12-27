@@ -10,7 +10,7 @@ import (
 // Маршруты /32 мимо туннеля переживают процесс, который их добавил. Чтобы
 // после аварии их было кому убрать, каждый проходит через журнал владельца
 // процесса: запись — до добавления в систему, вычёркивание — после
-// подтверждённого удаления. Лишняя запись безвредна, пропущенная — нет.
+// подтверждённого удаления. Маршрут, стоявший до нас, в журнал не попадает.
 
 var routeJournal struct {
 	mu       sync.Mutex
@@ -35,8 +35,9 @@ func SetRouteJournalHook(onAdd func(ip, gateway string) error, onRemove func(ip,
 }
 
 // journalRouteAdd вызывается до добавления маршрута. Возвращённую функцию
-// вызывают, если добавить не удалось.
-func journalRouteAdd(ip, gateway string) (undo func()) {
+// вызывают, если добавить не удалось или маршрут оказался чужим. present — он
+// уже стоит в системе: незнакомый журналу — чужой и не записывается.
+func journalRouteAdd(ip, gateway string, present bool) (undo func()) {
 	j := &routeJournal
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -46,6 +47,9 @@ func journalRouteAdd(ip, gateway string) (undo func()) {
 	i := slices.IndexFunc(j.routes[ip], func(r journaledRoute) bool { return r.gateway == gateway })
 	known := i >= 0
 	if !known {
+		if present {
+			return func() {}
+		}
 		i = len(j.routes[ip])
 		j.routes[ip] = append(j.routes[ip], journaledRoute{gateway: gateway})
 	}

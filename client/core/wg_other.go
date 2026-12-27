@@ -12,20 +12,20 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 // TeardownWindowsWireGuard — no-op на не-Windows платформах.
 func TeardownWindowsWireGuard() {}
 
-// runRouteAdd / runRouteDelete — заглушки для не-Windows. На других платформах
+// runRouteAdd / runRouteDeleteVia — заглушки для не-Windows. На других платформах
 // exclude-маршруты не используются (WG поднимается в режиме клиента через
 // встроенный API ОС), поэтому функции возвращают «не добавлено».
 func runRouteAdd(cidr, gateway string) bool {
 	return false
 }
 
-func runRouteDelete(cidr string) {}
+func runRouteAddBatch(cidrs []string, gateway string) []string { return nil }
 
 func runRouteDeleteVia(cidr, gateway string) {}
 
-func runRouteDeleteBatch(cidrs []string) {}
-
 func runRouteDeleteBatchVia(cidrs []string, gateway string) {}
+
+func releaseRoutes(cidrs []string, gateway string) { routeDeleteBatchFn(cidrs, gateway) }
 
 // applyTurnHostRoute — no-op на не-Windows платформах.
 func applyTurnHostRoute(ip net.IP) {}

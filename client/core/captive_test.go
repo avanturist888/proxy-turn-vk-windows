@@ -5,6 +5,7 @@ package core
 // Unit tests — network functions are not called.
 
 import (
+	"context"
 	"encoding/binary"
 	"net"
 	"strings"
@@ -1212,7 +1213,7 @@ func TestResolveDomainANonZeroIDAndUDPRetry(t *testing.T) {
 		}
 	}()
 
-	ips, err := resolveDomainAAddr("probe.example", pc.LocalAddr().String(), "", 2, 120*time.Millisecond)
+	ips, err := resolveDomainAAddr(context.Background(), "probe.example", pc.LocalAddr().String(), "", 2, 120*time.Millisecond)
 	if err != nil {
 		t.Fatalf("resolveDomainAAddr failed after UDP retry: %v", err)
 	}
@@ -1247,7 +1248,7 @@ func TestResolveDomainANonZeroIDAndUDPRetry(t *testing.T) {
 			_, _ = pcNX.WriteTo(resp, addr)
 		}
 	}()
-	if _, err := resolveDomainAAddr("missing.example", pcNX.LocalAddr().String(), "", 2, 120*time.Millisecond); err == nil {
+	if _, err := resolveDomainAAddr(context.Background(), "missing.example", pcNX.LocalAddr().String(), "", 2, 120*time.Millisecond); err == nil {
 		t.Fatal("expected NXDOMAIN error")
 	}
 	if nxSeen.Load() != 1 {

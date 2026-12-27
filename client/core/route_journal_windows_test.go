@@ -47,16 +47,28 @@ func newJournalStub(t *testing.T, rows []windows.MibIpForwardRow2, deleteErr map
 		runNetshFn, routeExeAddFn = origNetsh, origRoute
 		SetRouteJournalHook(nil, nil)
 	})
+	// Строка rows видна в таблице с того момента, как маршрут добавлен.
+	added := map[string]bool{}
+	readIPv4ForwardTableFn = func() (visible []windows.MibIpForwardRow2, _ error) {
+		for _, row := range rows {
+			if dst, gw, _ := staticRoutePrefix(&row); added[dst.String()+" via "+gw.String()] {
+				visible = append(visible, row)
+			}
+		}
+		return visible, nil
+	}
 	j := &journalStub{}
 	runNetshFn = func(args ...string) error {
 		if !slices.Contains(args, "add") {
 			return nil
 		}
 		j.log("route " + args[4])
+		added[args[4]+" via "+args[6]] = j.addErr == nil
 		return j.addErr
 	}
-	routeExeAddFn = func(cidr, _ string) ([]byte, error) {
+	routeExeAddFn = func(cidr, gw string) ([]byte, error) {
 		j.log("route " + cidr)
+		added[cidr+" via "+gw] = j.addErr == nil
 		return nil, j.addErr
 	}
 	del := deleteForwardRowFn
@@ -91,9 +103,9 @@ func (j *journalStub) want(t *testing.T, step string, events, open []string) {
 // TURN-маршрут записан до добавления и вычеркнут после удаления.
 func TestRouteJournalTurnRoute(t *testing.T) {
 	j := newJournalStub(t, []windows.MibIpForwardRow2{
-		testRouteRow("198.51.100.1/32", "192.0.2.1", windows.MIB_IPPROTO_NETMGMT),
+		testRouteRowOn(testLUID, "198.51.100.1/32", "192.0.2.1"),
 	}, nil)
-	rt := &wgRuntime{gateway: "192.0.2.1", iface: "test", turnRoutes: map[string]bool{}, stop: make(chan struct{})}
+	rt := &wgRuntime{gateway: "192.0.2.1", iface: "test", turnRoutes: map[string]turnRoute{}, stop: make(chan struct{})}
 	if !rt.addTurnRoute(net.ParseIP("198.51.100.1")) {
 		t.Fatal("маршрут не добавлен")
 	}
@@ -123,18 +135,19 @@ func TestRouteJournalFailures(t *testing.T) {
 	}, map[string]error{cidr + " via 192.0.2.2": windows.ERROR_ACCESS_DENIED})
 
 	j.addErr = errors.New("отказ")
-	if runRouteAdd(cidr, "192.0.2.1") || addHostRoute("test", "192.0.2.1", "198.51.100.1") == nil {
+	_, err := addHostRoute("test", "192.0.2.1", "198.51.100.1")
+	if runRouteAdd(cidr, "192.0.2.1") || err == nil {
 		t.Fatal("отказ системы не замечен")
 	}
 	if len(j.open) != 0 {
 		t.Errorf("после отказа в журнале %v", j.open)
 	}
 
-	// Повторное добавление не удалось, но прежний маршрут стоит.
+	// Повторное добавление ничего не создаёт: прежний маршрут стоит.
 	j.addErr = nil
-	runRouteAdd(cidr, "192.0.2.1")
-	j.addErr = errors.New("уже существует")
-	runRouteAdd(cidr, "192.0.2.1")
+	if !runRouteAdd(cidr, "192.0.2.1") || runRouteAdd(cidr, "192.0.2.1") {
+		t.Error("создан должен быть ровно один маршрут")
+	}
 	if want := []string{"198.51.100.1 via 192.0.2.1"}; !reflect.DeepEqual(j.open, want) {
 		t.Errorf("после повтора в журнале %v, want %v", j.open, want)
 	}
@@ -142,7 +155,7 @@ func TestRouteJournalFailures(t *testing.T) {
 	// Удаление через второй шлюз не подтверждено — запись остаётся.
 	j.addErr = nil
 	runRouteAdd(cidr, "192.0.2.2")
-	runRouteDeleteBatch([]string{cidr})
+	runRouteDeleteBatchVia([]string{cidr}, "")
 	if want := []string{"198.51.100.1 via 192.0.2.2"}; !reflect.DeepEqual(j.open, want) {
 		t.Errorf("после частичного удаления в журнале %v, want %v", j.open, want)
 	}
@@ -154,20 +167,17 @@ func TestRouteJournalRetriesFailedWrite(t *testing.T) {
 	const cidr = "198.51.100.1/32"
 	j := newJournalStub(t, []windows.MibIpForwardRow2{testRouteRow(cidr, "192.0.2.1", windows.MIB_IPPROTO_NETMGMT)}, nil)
 	j.diskErr = errors.New("диск недоступен")
-	for range 2 {
-		if !runRouteAdd(cidr, "192.0.2.1") {
-			t.Fatal("без журнала маршрут не поставлен")
-		}
+	if !runRouteAdd(cidr, "192.0.2.1") {
+		t.Fatal("без журнала маршрут не поставлен")
 	}
-	j.want(t, "отказ диска", []string{"route " + cidr, "route " + cidr}, nil)
+	j.want(t, "отказ диска", []string{"route " + cidr}, nil)
 
-	j.diskErr, j.addErr = nil, errors.New("уже существует")
+	j.diskErr = nil
 	runRouteAdd(cidr, "192.0.2.1")
-	j.want(t, "повтор", []string{"+198.51.100.1", "route " + cidr}, []string{"198.51.100.1 via 192.0.2.1"})
-	j.addErr = nil
+	j.want(t, "повтор", []string{"+198.51.100.1"}, []string{"198.51.100.1 via 192.0.2.1"})
 	runRouteAdd(cidr, "192.0.2.1")
-	j.want(t, "записанный не повторяется", []string{"route " + cidr}, []string{"198.51.100.1 via 192.0.2.1"})
-	runRouteDeleteBatch([]string{cidr})
+	j.want(t, "записанный не повторяется", nil, []string{"198.51.100.1 via 192.0.2.1"})
+	runRouteDeleteBatchVia([]string{cidr}, "")
 	j.want(t, "удаление", []string{"delete 198.51.100.1", "-198.51.100.1"}, nil)
 }
 
@@ -175,10 +185,30 @@ func TestRouteJournalRetriesFailedWrite(t *testing.T) {
 func TestRouteJournalSkipsSubnets(t *testing.T) {
 	j := newJournalStub(t, nil, nil)
 	runRouteAdd("203.0.113.0/24", "192.0.2.1")
-	runRouteDeleteBatch([]string{"203.0.113.0/24"})
+	runRouteDeleteBatchVia([]string{"203.0.113.0/24"}, "")
 	for _, e := range j.take() {
 		if strings.HasPrefix(e, "+") || strings.HasPrefix(e, "-") {
 			t.Errorf("подсеть попала в журнал: %s", e)
 		}
 	}
+}
+
+// Маршрут, стоявший до нас, в журнал не попадает: иначе после аварии супервизор
+// удалил бы чужой.
+func TestRouteJournalSkipsForeignRoute(t *testing.T) {
+	const ip = "198.51.100.1"
+	j := newJournalStub(t, nil, nil)
+	newLiveRoutes(t, append(testAddTable(), testRouteRowOn(testLUID, ip+"/32", "192.0.2.1"))...)
+	created, err := addHostRoute("test", "192.0.2.1", ip)
+	if err != nil || created || runRouteAdd(ip+"/32", "192.0.2.1") {
+		t.Errorf("чужой маршрут принят за свой: %v, %v", created, err)
+	}
+	j.want(t, "чужой маршрут", nil, nil)
+
+	// Маршрут появился между чтением таблицы и добавлением.
+	createForwardRowFn = func(*windows.MibIpForwardRow2) error { return windows.ERROR_OBJECT_ALREADY_EXISTS }
+	if runRouteAdd("198.51.100.2/32", "192.0.2.1") {
+		t.Error("чужой маршрут принят за свой")
+	}
+	j.want(t, "гонка", []string{"+198.51.100.2", "-198.51.100.2"}, nil)
 }

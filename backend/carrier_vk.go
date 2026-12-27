@@ -31,10 +31,18 @@ const (
 	vkSwitchTimeout = 8 * time.Second
 	vkColdTimeout   = 30 * time.Second
 	vkStartBudget   = 45 * time.Second
-	// Если есть куда уйти, первое подключение укладывается в vkOutageBudget.
+	// Если есть куда уйти, первое подключение укладывается в vkQuickStartBudget:
+	// вместе со снятием уже поднятого туннеля (1–2 с) и подъёмом резервного
+	// носителя (около 7 с) — меньше 20 с.
 	// vkQuickEntryTime — доля каждого следующего сервера: креды VK общие, их
 	// получает первый, поэтому ему достаётся всё остальное.
-	vkQuickEntryTime = 3500 * time.Millisecond
+	vkQuickStartBudget = 11 * time.Second
+	vkQuickEntryTime   = 3500 * time.Millisecond
+	// Возврат с резервного носителя на сервер, который только что ответил на
+	// проверки: спешить незачем, а подъём туннеля в Windows занимает до 10 с.
+	// vkReturnEntryTimeout — срок этого сервера, остаток — остальным.
+	vkReturnStartBudget  = 25 * time.Second
+	vkReturnEntryTimeout = 20 * time.Second
 	// vkPingTimeout — предел фоновой проверки сервера.
 	vkPingTimeout = 20 * time.Second
 	// vkReturnInterval — как часто проверять VK, работая через резервный
@@ -84,11 +92,15 @@ type VKTurnCarrier struct {
 	done     chan struct{}
 	starting bool
 	quick    bool // первое подключение ограничено: есть рабочий запасной путь
+	verified bool // quick-подключение идёт к серверу, который ответил на Probe
 	lastGood time.Time
 	received int64
 	// probeIdx — сервер, который проверяет Probe остановленного носителя;
 	// все до него проверку только что не прошли.
 	probeIdx int
+	// probeVerified — последняя проверка сервера probeIdx успешна. Действует на
+	// ближайший Start.
+	probeVerified bool
 }
 
 func newVKTurnCarrier(deps vkCarrierDeps) *VKTurnCarrier {
@@ -122,13 +134,18 @@ func (c *VKTurnCarrier) Start(ctx context.Context) error {
 	// Если запасной путь сам не поднялся, спешить некуда: медленному VK нужно
 	// дать подключиться.
 	quick := c.deps.HasFallback && (c.deps.FallbackBroken == nil || !c.deps.FallbackBroken())
-	budget := vkStartBudget
-	if quick {
-		budget = vkOutageBudget
-	}
 	c.mu.Lock()
-	c.chain, c.cancel, c.done, c.starting, c.quick = chain, cancel, done, true, quick
+	verified := quick && c.probeVerified
+	c.chain, c.cancel, c.done, c.starting = chain, cancel, done, true
+	c.quick, c.verified, c.probeVerified = quick, verified, false
 	c.mu.Unlock()
+	budget := vkStartBudget
+	switch {
+	case verified:
+		budget = vkReturnStartBudget
+	case quick:
+		budget = vkQuickStartBudget
+	}
 	go func() { defer close(done); _ = chain.Run(chainCtx) }()
 
 	startCtx, stopClock := withPausableTimeout(ctx, budget, c.deps.AwaitingUser)
@@ -167,7 +184,7 @@ func chainError(chain *failover.EntryChain) error {
 func (c *VKTurnCarrier) Stop(ctx context.Context) error {
 	c.mu.Lock()
 	cancel, done := c.cancel, c.done
-	c.chain, c.probeIdx = nil, 0
+	c.chain, c.probeIdx, c.probeVerified = nil, 0, false
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -183,17 +200,27 @@ func (c *VKTurnCarrier) Stop(ctx context.Context) error {
 	return nil
 }
 
+// startLimit — срок сервера с номером idx при первом подключении. Вызывать под mu.
+func (c *VKTurnCarrier) startLimit(idx int) time.Duration {
+	first := idx == c.probeIdx // первый из пробуемых
+	switch {
+	case !c.quick:
+		return vkColdTimeout
+	case c.verified && first:
+		return vkReturnEntryTimeout
+	case c.verified:
+		return vkReturnStartBudget - vkReturnEntryTimeout
+	case first:
+		return max(vkQuickEntryTime, vkQuickStartBudget-vkQuickEntryTime*time.Duration(len(c.deps.Entries)-1-idx))
+	}
+	return vkQuickEntryTime
+}
+
 // activate подключается к серверу e и убеждается, что через него есть интернет.
 func (c *VKTurnCarrier) activate(ctx context.Context, e failover.EntrySpec) error {
 	c.mu.Lock()
 	starting, knownBad := c.starting, c.starting && e.Priority < c.probeIdx
-	limit := vkColdTimeout
-	if c.quick {
-		limit = vkQuickEntryTime
-		if e.Priority == c.probeIdx { // первый из пробуемых
-			limit = max(limit, vkOutageBudget-vkQuickEntryTime*time.Duration(len(c.deps.Entries)-1-c.probeIdx))
-		}
-	}
+	limit := c.startLimit(e.Priority)
 	c.mu.Unlock()
 	if knownBad {
 		return errors.New("сервер не ответил на недавнюю проверку")
@@ -210,9 +237,12 @@ func (c *VKTurnCarrier) activate(ctx context.Context, e failover.EntrySpec) erro
 	if err := c.deps.Activate(ctx, e.ID); err != nil {
 		return err
 	}
-	for {
+	// Если срок выйдет, поднятый туннель остаётся: его снимет подключение к
+	// следующему серверу или Stop, без которого другой носитель не запускается.
+	var err error
+	for ctx.Err() == nil {
 		probeCtx, cancel := context.WithTimeout(ctx, vkProbeTimeout)
-		err := c.deps.ExitProbe(probeCtx)
+		err = c.deps.ExitProbe(probeCtx)
 		cancel()
 		if err == nil && ctx.Err() == nil {
 			c.markGood()
@@ -220,10 +250,10 @@ func (c *VKTurnCarrier) activate(ctx context.Context, e failover.EntrySpec) erro
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("туннель поднят, но выхода в интернет нет: %w", errors.Join(ctx.Err(), err))
 		case <-time.After(vkRetryInterval):
 		}
 	}
+	return fmt.Errorf("туннель поднят, но выхода в интернет нет: %w", errors.Join(ctx.Err(), err))
 }
 
 func (c *VKTurnCarrier) markGood() {
@@ -267,6 +297,9 @@ func (c *VKTurnCarrier) Probe(ctx context.Context) error {
 		idx = c.nextProbeIdx()
 	}
 	err := c.prober.probe(ctx, c.deps.Entries[idx])
+	c.mu.Lock()
+	c.probeVerified = err == nil
+	c.mu.Unlock()
 	if err != nil && !errors.Is(err, errPingPending) {
 		c.nextProbeIdx()
 	}

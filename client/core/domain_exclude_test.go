@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+	"errors"
 	"net"
 	"reflect"
 	"sort"
@@ -81,12 +83,13 @@ type routeOps struct {
 	mu      sync.Mutex
 	added   []string // «CIDR via шлюз»
 	batches [][]string
+	via     []string // шлюзы удалений
 }
 
 func stubRouteOps(t *testing.T) *routeOps {
 	t.Helper()
-	origAdd, origDelete := routeAddFn, routeDeleteBatchFn
-	t.Cleanup(func() { routeAddFn, routeDeleteBatchFn = origAdd, origDelete })
+	origAdd, origAddBatch, origDelete := routeAddFn, routeAddBatchFn, routeDeleteBatchFn
+	t.Cleanup(func() { routeAddFn, routeAddBatchFn, routeDeleteBatchFn = origAdd, origAddBatch, origDelete })
 	r := &routeOps{}
 	routeAddFn = func(cidr, gateway string) bool {
 		r.mu.Lock()
@@ -94,12 +97,21 @@ func stubRouteOps(t *testing.T) *routeOps {
 		r.added = append(r.added, cidr+" via "+gateway)
 		return true
 	}
-	routeDeleteBatchFn = func(cidrs []string) {
+	routeAddBatchFn = func(cidrs []string, gateway string) (added []string) {
+		for _, cidr := range cidrs {
+			if routeAddFn(cidr, gateway) {
+				added = append(added, cidr)
+			}
+		}
+		return added
+	}
+	routeDeleteBatchFn = func(cidrs []string, gateway string) {
 		cidrs = append([]string(nil), cidrs...)
 		sort.Strings(cidrs)
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		r.batches = append(r.batches, cidrs)
+		r.via = append(r.via, gateway)
 	}
 	return r
 }
@@ -108,7 +120,7 @@ func stubResolve(t *testing.T, fn func(domain string) []net.IP) {
 	t.Helper()
 	orig := resolveDomainAFn
 	t.Cleanup(func() { resolveDomainAFn = orig })
-	resolveDomainAFn = func(domain, _, _ string) ([]net.IP, error) { return fn(domain), nil }
+	resolveDomainAFn = func(_ context.Context, domain, _, _ string) ([]net.IP, error) { return fn(domain), nil }
 }
 
 func TestDomainExcluderStopDeletesInOneBatch(t *testing.T) {
@@ -179,5 +191,81 @@ func TestDomainExcluderSetGatewayMovesInOneBatch(t *testing.T) {
 	}
 	if want := [][]string{{"198.51.100.1/32", "198.51.100.2/32"}}; !reflect.DeepEqual(r.batches, want) {
 		t.Errorf("batches = %v, want %v", r.batches, want)
+	}
+	if want := []string{"192.0.2.1"}; !reflect.DeepEqual(r.via, want) {
+		t.Errorf("удаление через %v, want %v", r.via, want)
+	}
+}
+
+// DNS молчит: Start не ждёт первого прохода, Stop прерывает его сразу и после
+// себя маршрутов не оставляет.
+func TestDomainExcluderStartStopWithSilentDNS(t *testing.T) {
+	// Молчащий сервер: запрос принимает, но не отвечает.
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	r := stubRouteOps(t)
+	resolving := make(chan struct{}, 8)
+	orig := resolveDomainAFn
+	t.Cleanup(func() { resolveDomainAFn = orig })
+	resolveDomainAFn = func(ctx context.Context, domain, _, _ string) ([]net.IP, error) {
+		resolving <- struct{}{}
+		_, err := resolveDomainAAddr(ctx, domain, pc.LocalAddr().String(), "", 2, 30*time.Second)
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("запрос не прерван: %v", err)
+		}
+		// Ответ, успевший прийти одновременно с остановкой.
+		return []net.IP{net.IPv4(198, 51, 100, 1)}, nil
+	}
+	de := newDomainExcluder([]string{"a.example.com", "b.example.com", "*.example.org"}, "192.0.2.1", "test",
+		[]string{"192.0.2.53", "192.0.2.54"}, "")
+
+	started := make(chan struct{})
+	go func() { de.Start(); close(started) }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start ждёт ответа DNS")
+	}
+	<-resolving
+
+	begin := time.Now()
+	stopped := make(chan struct{})
+	go func() { de.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop ждёт ответа DNS")
+	}
+	if took := time.Since(begin); took > 200*time.Millisecond {
+		t.Errorf("Stop занял %s", took)
+	}
+	if n := len(resolving); n != 0 {
+		t.Errorf("после Stop начато запросов: %d", n)
+	}
+	if len(r.added) != 0 {
+		t.Errorf("после Stop добавлены маршруты %v", r.added)
+	}
+}
+
+// Первый проход идёт сразу после Start, а не через интервал refresh.
+func TestDomainExcluderFirstRefreshInBackground(t *testing.T) {
+	r := stubRouteOps(t)
+	stubResolve(t, func(string) []net.IP { return []net.IP{net.IPv4(198, 51, 100, 1)} })
+	de := newDomainExcluder([]string{"a.example.com"}, "192.0.2.1", "test", []string{"192.0.2.53"}, "")
+	de.Start()
+	defer de.Stop()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		r.mu.Lock()
+		added := append([]string(nil), r.added...)
+		r.mu.Unlock()
+		if reflect.DeepEqual(added, []string{"198.51.100.1/32 via 192.0.2.1"}) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("added = %v", added)
+		}
 	}
 }
