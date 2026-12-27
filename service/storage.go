@@ -97,8 +97,9 @@ func moveAside(path string) error {
 
 // Options — параметры службы из service.json (правит только администратор).
 type Options struct {
-	// AllowUnsignedUpdates разрешает обновления без подписи Authenticode
-	// (проверка SHA-256 остаётся). Испорченная подпись отвергается всегда.
+	// AllowUnsignedUpdates разрешает обновления без подписи: ни релиза
+	// (SHA256SUMS.txt.sig), ни Authenticode (проверка SHA-256 остаётся).
+	// Испорченная подпись отвергается всегда.
 	AllowUnsignedUpdates bool `json:"allow_unsigned_updates,omitempty"`
 	// RemoteConfigKeys — дополнительные к встроенным публичные ключи Ed25519
 	// (base64), подписи которых служба доверяет удалённый конфиг.

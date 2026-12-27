@@ -782,10 +782,16 @@ func (h *ServiceHost) stageUpdate(req control.Request) (string, updater.ReleaseI
 			return "", info, err
 		}
 	}
+	// Служба всегда берёт релиз заново: подпись удостоверяет архив, а с файлами
+	// его связывает только распаковка в этом же вызове, не прошлый pending.json.
+	cfg.SkipCache = true
 	pending, err := updater.StageRelease(ctx, cfg, info, func(pct int) {
 		h.app.setUpdateStatus(UpdateStatus{State: "downloading", Version: info.Version, URL: info.URL, Body: info.Body,
 			Prerelease: info.Prerelease, Progress: pct})
 	})
+	if errors.Is(err, updater.ErrSignatureInvalid) {
+		return "", info, fmt.Errorf("подпись версии %s неверна — установка отклонена: %w", info.Version, err)
+	}
 	if err != nil {
 		return "", info, fmt.Errorf("загрузка обновления: %w", err)
 	}

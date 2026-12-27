@@ -30,8 +30,9 @@ import (
 // только если он завис.
 const workerStopTimeout = 28 * time.Second
 
-// publisher — чьей подписью должны быть подписаны обновления. Пока издатель не
-// закреплён, достаточно любой действительной подписи с доверенным корнем.
+// publisher — закреплённый издатель Authenticode (если используется). Пока
+// издатель не закреплён, сторонние Authenticode-сертификаты не принимаются,
+// чтобы нельзя было обойти закреплённую Ed25519-подпись релиза чужим сертификатом.
 var publisher updater.AuthenticodeVerifier
 
 func newTransaction(layout service.Layout) *updater.Transaction {
@@ -39,16 +40,27 @@ func newTransaction(layout service.Layout) *updater.Transaction {
 		VersionsDir: layout.VersionsDir(),
 		StateFile:   layout.UpdateStateFile(),
 		Verify: func(path string) error {
+			allowUnsigned := func() bool {
+				o, oerr := layout.LoadOptions()
+				return oerr == nil && o.AllowUnsignedUpdates
+			}
+			if !publisher.Pinned() {
+				if allowUnsigned() {
+					return nil
+				}
+				return updater.ErrUnsigned
+			}
 			err := publisher.Verify(path)
 			if !errors.Is(err, updater.ErrUnsigned) {
 				return err
 			}
 			// Без подписи — только с явного разрешения администратора.
-			if o, oerr := layout.LoadOptions(); oerr == nil && o.AllowUnsignedUpdates {
+			if allowUnsigned() {
 				return nil
 			}
 			return err
 		},
+		VerifyRelease: updater.VerifyPendingRelease,
 	}
 }
 

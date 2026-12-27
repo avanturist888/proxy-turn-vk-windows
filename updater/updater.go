@@ -5,6 +5,7 @@ package updater
 import (
 	"archive/zip"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -47,6 +48,8 @@ var (
 	ErrChecksum      = errors.New("SHA-256 verification failed")
 	ErrCrashLoop     = errors.New("update skipped after repeated failed attempts")
 	ErrVersionFailed = errors.New("update version previously failed to start")
+
+	errTooLarge = errors.New("response is too large")
 )
 
 // Config configures repository, staging root, and HTTP clients.
@@ -58,6 +61,12 @@ type Config struct {
 	MetaClient     *http.Client
 	DownloadClient *http.Client
 	UserAgent      string
+	// ReleasePubKeys verify SHA256SUMS.txt.sig; nil means ReleasePubKeysHex,
+	// an empty slice turns signature checks off.
+	ReleasePubKeys []ed25519.PublicKey
+	// SkipCache makes StageRelease always download, verify and unpack the
+	// release again, whatever pending.json says.
+	SkipCache bool
 }
 
 func (c Config) repo() string {
@@ -125,6 +134,7 @@ type ReleaseInfo struct {
 	AssetName    string `json:"assetName,omitempty"`
 	AssetURL     string `json:"assetUrl,omitempty"`
 	ChecksumsURL string `json:"checksumsUrl,omitempty"`
+	SignatureURL string `json:"signatureUrl,omitempty"`
 	Prerelease   bool   `json:"prerelease,omitempty"`
 }
 
@@ -137,6 +147,14 @@ type PendingUpdate struct {
 	ReleaseNotes string            `json:"releaseNotes,omitempty"`
 	Prerelease   bool              `json:"prerelease,omitempty"`
 	StagedAt     string            `json:"stagedAt"`
+
+	// Evidence of the release signature, set only if it was verified; see
+	// VerifyPendingRelease. ReleaseSignedBy is informational.
+	Repo            string `json:"repo,omitempty"`
+	ArchiveSHA256   string `json:"archiveSha256,omitempty"`
+	ReleaseSums     []byte `json:"releaseSums,omitempty"` // exact bytes, base64 in JSON
+	ReleaseSig      string `json:"releaseSig,omitempty"`
+	ReleaseSignedBy string `json:"releaseSignedBy,omitempty"`
 }
 
 // GuardState tracks in-flight update attempts to prevent crash loops.
@@ -331,13 +349,15 @@ func buildReleaseInfo(repo, currentVersion, assetName string, rel githubRelease)
 	if ver == "" || !IsNewerVersion(currentVersion, ver) {
 		return ReleaseInfo{}
 	}
-	var assetURL, checksumsURL string
+	var assetURL, checksumsURL, signatureURL string
 	for _, a := range rel.Assets {
 		switch {
 		case strings.EqualFold(a.Name, assetName):
 			assetURL = strings.TrimSpace(a.URL)
 		case strings.EqualFold(a.Name, "SHA256SUMS.txt"):
 			checksumsURL = strings.TrimSpace(a.URL)
+		case strings.EqualFold(a.Name, SignatureAssetName):
+			signatureURL = strings.TrimSpace(a.URL)
 		}
 	}
 	pageURL := strings.TrimSpace(rel.HTMLURL)
@@ -352,6 +372,7 @@ func buildReleaseInfo(repo, currentVersion, assetName string, rel githubRelease)
 		AssetName:    assetName,
 		AssetURL:     assetURL,
 		ChecksumsURL: checksumsURL,
+		SignatureURL: signatureURL,
 		Prerelease:   rel.Prerelease,
 	}
 }
@@ -528,7 +549,10 @@ func VerifyPending(cfg Config, p *PendingUpdate) error {
 }
 
 // StageRelease downloads, verifies SHA-256 fail-closed, extracts allowlisted files,
-// and atomically writes pending.json. Already-verified staged versions are reused.
+// and atomically writes pending.json. Already-verified staged versions are reused
+// unless cfg.SkipCache is set.
+// If the release has SHA256SUMS.txt.sig and there are keys to check it with, a bad
+// signature stops the update before the archive is downloaded.
 func StageRelease(ctx context.Context, cfg Config, info ReleaseInfo, onProgress func(int)) (*PendingUpdate, error) {
 	safeVer, err := sanitizeVersionDir(info.Version)
 	if err != nil {
@@ -543,14 +567,21 @@ func StageRelease(ctx context.Context, cfg Config, info ReleaseInfo, onProgress 
 	if err := validateDownloadURL(info.ChecksumsURL); err != nil {
 		return nil, fmt.Errorf("checksums URL: %w", err)
 	}
+	if info.SignatureURL != "" {
+		if err := validateDownloadURL(info.SignatureURL); err != nil {
+			return nil, fmt.Errorf("signature URL: %w", err)
+		}
+	}
 
 	// Reuse already-staged and verified files for this version.
-	if existing, err := LoadPending(cfg); err == nil && existing.Version == info.Version {
-		if VerifyPending(cfg, existing) == nil {
-			if onProgress != nil {
-				onProgress(100)
+	if !cfg.SkipCache {
+		if existing, err := LoadPending(cfg); err == nil && existing.Version == info.Version {
+			if existing.reusable(cfg, info) && VerifyPending(cfg, existing) == nil {
+				if onProgress != nil {
+					onProgress(100)
+				}
+				return existing, nil
 			}
-			return existing, nil
 		}
 	}
 
@@ -559,11 +590,27 @@ func StageRelease(ctx context.Context, cfg Config, info ReleaseInfo, onProgress 
 	}
 
 	// 1. Download and parse SHA256SUMS.txt first (fail-closed).
-	sumsText, err := downloadSmallText(ctx, cfg, info.ChecksumsURL, maxChecksumsBytes)
+	sumsBytes, err := downloadSmallBytes(ctx, cfg, info.ChecksumsURL, maxChecksumsBytes)
 	if err != nil {
 		return nil, fmt.Errorf("download SHA256SUMS.txt: %w", err)
 	}
-	expectedZipHash, err := ParseSHA256Sums(sumsText, info.AssetName)
+	var sigBytes []byte
+	var signedBy string
+	if pubs := cfg.releasePubKeys(); info.SignatureURL != "" && len(pubs) > 0 {
+		sigBytes, err = downloadSmallBytes(ctx, cfg, info.SignatureURL, maxSignatureBytes)
+		if errors.Is(err, errTooLarge) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("%w: %s: %w", ErrSignatureInvalid, SignatureAssetName, err)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("download %s: %w", SignatureAssetName, err)
+		}
+		signedBy, err = VerifyReleaseSums(pubs, cfg.repo(), info.Version, sumsBytes, sigBytes)
+		if err != nil {
+			return nil, err
+		}
+		log.Printf("[Update] release %s is signed by key %s", info.Version, signedBy)
+	}
+	expectedZipHash, err := ParseSHA256Sums(string(sumsBytes), info.AssetName)
 	if err != nil {
 		return nil, err
 	}
@@ -610,6 +657,13 @@ func StageRelease(ctx context.Context, cfg Config, info ReleaseInfo, onProgress 
 		ReleaseNotes: info.Body,
 		Prerelease:   info.Prerelease,
 		StagedAt:     time.Now().UTC().Format(time.RFC3339),
+	}
+	if signedBy != "" {
+		pending.Repo = cfg.repo()
+		pending.ArchiveSHA256 = actualZipHash
+		pending.ReleaseSums = sumsBytes
+		pending.ReleaseSig = string(sigBytes)
+		pending.ReleaseSignedBy = signedBy
 	}
 	if err := VerifyPending(cfg, pending); err != nil {
 		_ = os.RemoveAll(finalDir)
@@ -664,28 +718,28 @@ func pruneStaleTempDirs(cfg Config, minAge time.Duration) {
 	}
 }
 
-func downloadSmallText(ctx context.Context, cfg Config, rawURL string, limit int64) (string, error) {
+func downloadSmallBytes(ctx context.Context, cfg Config, rawURL string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	req.Header.Set("User-Agent", cfg.userAgent())
 	resp, err := cfg.metaClient().Do(req)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if int64(len(data)) > limit {
-		return "", fmt.Errorf("response exceeds %d bytes", limit)
+		return nil, fmt.Errorf("%w: more than %d bytes", errTooLarge, limit)
 	}
-	return string(data), nil
+	return data, nil
 }
 
 func downloadAndHash(ctx context.Context, cfg Config, rawURL, dstPath string, limit int64, onProgress func(int)) (string, error) {

@@ -2,6 +2,7 @@ package updater
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -837,6 +838,81 @@ func TestStageUpdate(t *testing.T) {
 		cfg, p := downloadRelease(t, "2.0.0.1", map[string][]byte{"wdtt.exe": []byte("MZ-gui")})
 		refused(t, r, cfg, p, nil)
 	})
+}
+
+func TestStageUpdateSignedRelease(t *testing.T) {
+	pub, priv := newKey(t)
+	other, _ := newKey(t)
+	// setup stages a release signed by the pinned key. Authenticode rejects every
+	// file unless the test says otherwise.
+	setup := func(t *testing.T, signed bool) (*rig, Config, *PendingUpdate) {
+		t.Helper()
+		s := newSignedServer(t)
+		if signed {
+			s.sig = mustSign(t, priv, sigRepo, "2.0.0.1", s.sums)
+		}
+		cfg := s.config(t, pub)
+		p, err := s.stage(t, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := newRig(t)
+		r.tx.Verify = func(string) error { return ErrUnsigned }
+		r.tx.VerifyRelease = VerifyPendingRelease
+		return r, cfg, p
+	}
+
+	t.Run("needs no Authenticode", func(t *testing.T) {
+		r, cfg, p := setup(t, true)
+		if err := r.tx.StageUpdate(cfg, p); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.tx.BeginSwitch("2.0.0.1", false, ""); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("unsigned release", func(t *testing.T) {
+		r, cfg, p := setup(t, false)
+		if err := r.tx.StageUpdate(cfg, p); !errors.Is(err, ErrUnsigned) {
+			t.Fatalf("StageUpdate = %v", err)
+		}
+		r.tx.Verify = func(string) error { return nil } // allowed by the administrator
+		if err := r.tx.StageUpdate(cfg, p); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("changed after download", func(t *testing.T) {
+		r, cfg, p := setup(t, true)
+		if err := os.WriteFile(filepath.Join(p.StageDir, ServiceExe), []byte("MZ-evil"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.tx.StageUpdate(cfg, p); !errors.Is(err, ErrChecksum) {
+			t.Fatalf("StageUpdate = %v", err)
+		}
+	})
+	for name, spoil := range map[string]func(r *rig, cfg *Config, p *PendingUpdate){
+		"sums":            func(_ *rig, _ *Config, p *PendingUpdate) { p.ReleaseSums[0] ^= 1 },
+		"signature":       func(_ *rig, _ *Config, p *PendingUpdate) { p.ReleaseSig = "signed" },
+		"archive":         func(_ *rig, _ *Config, p *PendingUpdate) { p.ArchiveSHA256 = strings.Repeat("0", 64) },
+		"version":         func(_ *rig, _ *Config, p *PendingUpdate) { p.Version = "2.0.0.2" },
+		"repository":      func(_ *rig, cfg *Config, _ *PendingUpdate) { cfg.Repo = "example/other" },
+		"replaced key":    func(_ *rig, cfg *Config, _ *PendingUpdate) { cfg.ReleasePubKeys = []ed25519.PublicKey{other} },
+		"no keys":         func(_ *rig, cfg *Config, _ *PendingUpdate) { cfg.ReleasePubKeys = []ed25519.PublicKey{} },
+		"nobody to check": func(r *rig, _ *Config, _ *PendingUpdate) { r.tx.VerifyRelease = nil },
+	} {
+		t.Run("bad "+name, func(t *testing.T) {
+			r, cfg, p := setup(t, true)
+			// Even with unsigned updates allowed.
+			r.tx.Verify = func(string) error { return nil }
+			spoil(r, &cfg, p)
+			if err := r.tx.StageUpdate(cfg, p); !errors.Is(err, ErrSignatureInvalid) {
+				t.Fatalf("StageUpdate = %v", err)
+			}
+			if left, _ := os.ReadDir(r.tx.VersionsDir); len(left) != 0 {
+				t.Fatalf("files left after refusal: %v", left)
+			}
+		})
+	}
 }
 
 func TestSyncInstalled(t *testing.T) {

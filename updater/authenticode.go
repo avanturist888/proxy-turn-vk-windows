@@ -24,6 +24,10 @@ type AuthenticodeVerifier struct {
 	AllowedSubjectCN string
 }
 
+// Pinned reports whether the verifier restricts accepted certificates to a
+// specific publisher (by SHA-256 pin or Subject CN).
+func (v AuthenticodeVerifier) Pinned() bool { return v.pinned() }
+
 func (v AuthenticodeVerifier) pinned() bool {
 	return len(v.AllowedCertSHA256) > 0 || v.AllowedSubjectCN != ""
 }

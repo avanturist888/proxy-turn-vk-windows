@@ -105,7 +105,11 @@ type Transaction struct {
 	// StateFile is <root>/update_state.json.
 	StateFile string
 	// Verify checks the Authenticode signature of every staged executable.
+	// It is not consulted for a release whose signature VerifyRelease accepts.
 	Verify func(path string) error
+	// VerifyRelease checks the signature of a signed release (normally
+	// VerifyPendingRelease). Without it signed releases are refused.
+	VerifyRelease func(cfg Config, p *PendingUpdate) error
 	// CommitWindow defaults to DefaultCommitWindow.
 	CommitWindow time.Duration
 	// StabilityWindow and MaxPostCommitCrashes default to the constants above.
@@ -229,7 +233,8 @@ func (t *Transaction) ResetCorruptState() error {
 
 // StageUpdate installs a downloaded release into versions/<ver>. The archive
 // was already checked against the release SHA256SUMS.txt by StageRelease;
-// here every file is re-hashed while it is copied, and every executable must
+// here every file is re-hashed while it is copied. A signed release must pass
+// VerifyRelease, with no way around it; in an unsigned one every executable must
 // pass Authenticode verification before the directory gets its final name.
 func (t *Transaction) StageUpdate(cfg Config, p *PendingUpdate) error {
 	if err := VerifyPending(cfg, p); err != nil {
@@ -247,6 +252,15 @@ func (t *Transaction) StageUpdate(cfg Config, p *PendingUpdate) error {
 	}
 	if t.Verify == nil {
 		return errors.New("signature verifier is not configured")
+	}
+	signed := p.ReleaseSig != ""
+	if signed {
+		if t.VerifyRelease == nil {
+			return fmt.Errorf("%w: release verifier is not configured", ErrSignatureInvalid)
+		}
+		if err := t.VerifyRelease(cfg, p); err != nil {
+			return err
+		}
 	}
 
 	t.mu.Lock()
@@ -286,7 +300,7 @@ func (t *Transaction) StageUpdate(cfg Config, p *PendingUpdate) error {
 		if err := os.Rename(part, dst); err != nil {
 			return err
 		}
-		if strings.HasSuffix(rel, ".exe") {
+		if !signed && strings.HasSuffix(rel, ".exe") {
 			if err := t.Verify(dst); err != nil {
 				return fmt.Errorf("signature of %s: %w", rel, err)
 			}

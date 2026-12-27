@@ -4,15 +4,13 @@
 
 Форк [proxy-turn-vk-android](https://github.com/amurcanov/proxy-turn-vk-android) с полностью переписанным десктопным UI на [Wails](https://wails.io).
 
-> **Сборки этого форка** (avanturist888) — [Releases](https://github.com/avanturist888/proxy-turn-vk-windows/releases).
+> **Сборки этого форка** (avanturist888) - [Releases](https://github.com/avanturist888/proxy-turn-vk-windows/releases).
 > Установщик `wdtt-setup-windows-amd64.exe`: один запрос прав администратора, дальше WDTT
-> запускается без UAC, в консоли — команда `wdtt` (`wdtt help`). Совместим с сервером
+> запускается без UAC, в консоли - команда `wdtt` (`wdtt help`). Совместим с сервером
 > SpaceNeuroX до и после 3a003c4 (AUTH). Сборки делает CI из исходников тега, контрольные
-> суммы — в `SHA256SUMS.txt`, политика подписи — [CODE_SIGNING.md](CODE_SIGNING.md).
+> суммы - в `SHA256SUMS.txt`, оффлайн Ed25519-подпись релизов (`SHA256SUMS.txt.sig`) - в
+> [CODE_SIGNING.md](CODE_SIGNING.md).
 > Проверенные изменения уходят в [upstream](https://github.com/IGOR7276/proxy-turn-vk-windows) пулл-реквестами.
->
-> Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by
-> [SignPath Foundation](https://signpath.org/) — see [CODE_SIGNING.md](CODE_SIGNING.md).
 
 ---
 
@@ -131,7 +129,10 @@ scripts\install-svc.ps1 -Uninstall
   То же — если в первые 5 минут новая версия трижды упала.
 - Отменённую версию кнопка «Обновить» повторно не ставит; поставить её всё равно —
   `wdtt update apply --force`.
-- Неподписанные релизы служба отвергает; разрешить их — `-AllowUnsignedUpdates`.
+- Служба принимает обновления с оффлайн-подписью Ed25519 (`SHA256SUMS.txt.sig`) доверенного
+  ключа. Authenticode годится, только если в сборке явно закреплён его издатель. Остальные
+  релизы служба отвергает; разрешить неподписанные - `-AllowUnsignedUpdates`. Неверную подпись
+  `SHA256SUMS.txt.sig` не принимает никогда.
 - Капчу и вход VK по-прежнему показывает окно: без него доступен только автоматический обход.
 
 ### Запасные пути
