@@ -450,9 +450,19 @@ if ($Uninstall) {
 }
 
 Assert-SafeInstallDir
-try { Install-Wdtt }
-catch {
+$svcLogPath = Join-Path $env:TEMP 'wdtt-install-svc.log'
+$transcriptStarted = $false
+if (-not $DryRun) {
+    try {
+        Start-Transcript -Path $svcLogPath -Force | Out-Null
+        $transcriptStarted = $true
+    } catch { }
+}
+try {
+    Install-Wdtt
+} catch {
     Write-Host "Установка не выполнена: $_"
+    if ($transcriptStarted) { try { Stop-Transcript | Out-Null } catch { } }
     exit 1
 }
 
@@ -460,4 +470,5 @@ if ($DryRun) { Write-Host '[DryRun] Ничего не изменено.'; exit 0
 Write-Host ''
 Write-Host 'Готово. Окно WDTT и команда wdtt работают через службу без прав администратора.'
 Write-Host 'Проверка: wdtt svc status'
+if ($transcriptStarted) { try { Stop-Transcript | Out-Null } catch { } }
 exit 0

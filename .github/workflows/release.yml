@@ -230,9 +230,18 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File "$dir\install-svc.ps1"
           if ($LASTEXITCODE) { throw 'install-svc.ps1 не установил службу' }
           & "$dir\cli\wdtt.exe" svc status; if ($LASTEXITCODE) { throw 'служба не отвечает' }
+          $svcLog = Join-Path $env:TEMP 'wdtt-install-svc.log'
+          Remove-Item -LiteralPath $svcLog -Force -ErrorAction SilentlyContinue
           $p = Start-Process $setup -ArgumentList '/S' -PassThru
-          if (-not $p.WaitForExit(300000)) { throw 'setup /S поверх службы не завершился за 5 минут' }
-          if ($p.ExitCode) { throw "setup /S поверх службы: код $($p.ExitCode)" }
+          if (-not $p.WaitForExit(300000)) {
+            if (Test-Path $svcLog) { Get-Content $svcLog -Tail 80 }
+            Stop-Process -Id $p.Id -Force; throw 'setup /S поверх службы не завершился за 5 минут'
+          }
+          if ($p.ExitCode) {
+            if (Test-Path $svcLog) { Write-Host '== wdtt-install-svc.log =='; Get-Content $svcLog -Tail 80 }
+            if (Test-Path 'C:\ProgramData\WDTT\supervisor.log') { Write-Host '== supervisor.log =='; Get-Content 'C:\ProgramData\WDTT\supervisor.log' -Tail 40 }
+            throw "setup /S поверх службы: код $($p.ExitCode)"
+          }
           & "$dir\cli\wdtt.exe" svc status; if ($LASTEXITCODE) { throw 'после обновления служба не отвечает' }
           Write-Host '== uninstall /S'
           $u = Start-Process "$dir\uninstall.exe" -ArgumentList '/S' -PassThru
@@ -271,13 +280,13 @@ jobs:
           $v = '${{ steps.ver.outputs.version }}'
           $signed = if ($env:SIGN -eq 'true') { 'Подписано SignPath Foundation.' } else { 'Сборка не подписана: Windows может показать SmartScreen («Подробнее» → «Выполнить в любом случае»).' }
           $notes = @"
-          WDTT $v — сборка форка avanturist888 из исходников этого тега.
+          WDTT $v - сборка форка avanturist888 из исходников этого тега.
 
           **Установка:** скачайте ``wdtt-setup-windows-amd64.exe`` и запустите (один запрос прав администратора). Дальше WDTT запускается без UAC, в консоли доступна команда ``wdtt``.
-          Без установщика: ``wdtt-windows-amd64.zip`` → ``install.ps1`` (туннель службой Windows — ``install-svc.ps1``).
+          Без установщика: ``wdtt-windows-amd64.zip`` -> ``install.ps1`` (туннель службой Windows - ``install-svc.ps1``).
 
           $signed
           Сервер для «Деплой VPS» собран из исходников SpaceNeuroX/proxy-turn-vk-android e657ce4.
-          Контрольные суммы — ``SHA256SUMS.txt``.
+          Контрольные суммы - ``SHA256SUMS.txt``.
           "@
           gh release create "v$v" dist/out/* --prerelease --title "WDTT $v" --notes $notes --verify-tag
