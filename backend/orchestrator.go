@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -706,6 +707,8 @@ type Orchestrator struct {
 	// userWaits — сколько окон сейчас ждут человека (вход VK, ручная капча). В
 	// отличие от vkAuthInFlight, автоматические запросы к VK сюда не входят.
 	userWaits atomic.Int32
+	// noWindow — текущей сессии понадобилось окно VK, а оно закрыто.
+	noWindow atomic.Bool
 }
 
 // Параметры backoff автопереподключения.
@@ -1335,10 +1338,14 @@ func (o *Orchestrator) fetchVkAccountCreds(ctx context.Context, link string) (st
 	}
 	begin, end := o.userWait()
 	defer end()
-	return currentAuthUI().FetchTurnCreds(ctx, o.appCtx, link, func() {
+	user, pass, urls, err := currentAuthUI().FetchTurnCreds(ctx, o.appCtx, link, func() {
 		begin()
 		log.Printf("[VK Auth] Требуется вход в аккаунт VK — войдите в открывшемся окне")
 	})
+	if errors.Is(err, errNoWindow) && core.InteractionAllowed(ctx) {
+		o.noWindow.Store(true)
+	}
+	return user, pass, urls, err
 }
 
 // solveCaptcha передаёт капчу окну. Человека ждут только ручные режимы: auto

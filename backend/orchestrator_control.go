@@ -237,7 +237,9 @@ func (o *Orchestrator) announceProfile(p ConnectParams) {
 
 // activate подключается к серверу p вместо текущего и ждёт, пока поднимется
 // адаптер. Одна попытка: повторы и выбор сервера — дело вызывающего.
-func (o *Orchestrator) activate(ctx context.Context, p ConnectParams) error {
+// needWindow — если креды VK без окна не получить, отказать сразу, а не ждать,
+// пока его откроют.
+func (o *Orchestrator) activate(ctx context.Context, p ConnectParams, needWindow bool) error {
 	if !o.stopCurrent() {
 		return errStopTimeout
 	}
@@ -245,6 +247,7 @@ func (o *Orchestrator) activate(ctx context.Context, p ConnectParams) error {
 		return err
 	}
 	p.AutoReconnect = false
+	o.noWindow.Store(false)
 	if err := o.start(p, false); err != nil {
 		return err
 	}
@@ -259,6 +262,12 @@ func (o *Orchestrator) activate(ctx context.Context, p ConnectParams) error {
 	for !sess.wasUp.Load() {
 		select {
 		case <-t.C:
+			// Если креды уже есть, без окна осталась лишь одна из следующих
+			// групп: туннель поднимется и без неё.
+			if needWindow && o.noWindow.Load() && (pc == nil || !pc.isCompleted(stepVK)) {
+				o.stopSession(sess, true)
+				return errNoWindow
+			}
 		case <-sess.done:
 			if reason := pc.failure(); reason != "" {
 				return errors.New(reason)

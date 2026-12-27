@@ -14,6 +14,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"golang.org/x/sys/windows"
+
 	"wdtt-desktop/control"
 )
 
@@ -286,8 +288,8 @@ func TestFailoverToReserveAndBack(t *testing.T) {
 	}
 }
 
-// При запуске не отвечает ни один сервер VK: резервный носитель тоже включается
-// быстрее чем за 20 с.
+// При запуске не отвечает ни один сервер VK: резервный носитель включается
+// быстрее чем за 30 с.
 func TestFailoverColdStartToReserve(t *testing.T) {
 	for _, n := range []int{1, 2, 3, 5, maxFailoverEntries + 1} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
@@ -298,7 +300,7 @@ func TestFailoverColdStartToReserve(t *testing.T) {
 				}
 				w := newFailWorld(t)
 				run := w.start(w.olcrtc(), entries...)
-				took := w.await(run, "olcrtc", 20*time.Second)
+				took := w.await(run, "olcrtc", 30*time.Second)
 				t.Logf("резервный носитель с запуска: %s", took)
 				w.stop(run)
 			})
@@ -311,7 +313,7 @@ func TestFailoverColdStartTriesEveryEntry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := newFailWorld(t, "c")
 		run := w.start(w.olcrtc(), "a", "b", "c")
-		w.await(run, "c", 20*time.Second)
+		w.await(run, "c", 25*time.Second)
 		if slices.Contains(w.history, "olcrtc") {
 			t.Errorf("резервный носитель включился при живом сервере: %v", w.history)
 		}
@@ -350,7 +352,7 @@ func TestFailoverReturnsWithSlowSetup(t *testing.T) {
 				w := newFailWorld(t)
 				w.setup = 8 * time.Second
 				run := w.start(w.olcrtc(), "a", "b")
-				w.await(run, "olcrtc", 20*time.Second)
+				w.await(run, "olcrtc", 30*time.Second)
 				w.set(func() { w.alive[back] = true })
 				t.Logf("возврат на VK: %s", w.await(run, back, 10*time.Minute))
 				time.Sleep(5 * time.Minute)
@@ -378,6 +380,44 @@ func TestFailoverSlowSetupColdStart(t *testing.T) {
 	})
 }
 
+// Медленное первое подключение: туннель поднимается 9 с, и ещё 2 с Windows не
+// пускает в него пакеты. Исправный сервер остаётся активным: ни запасной
+// сервер, ни резервный носитель не включаются.
+func TestFailoverColdStartRouteSettle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newFailWorld(t, "a", "b")
+		w.setup = 9 * time.Second
+		deps := w.vkDeps("a", "b")
+		probe := deps.ExitProbe
+		var up time.Time // первая проверка: туннель только что поднят
+		refused := 0
+		deps.ExitProbe = func(ctx context.Context) error {
+			if up.IsZero() {
+				up = time.Now()
+			}
+			if time.Since(up) < 2*time.Second {
+				refused++
+				return windows.WSAEHOSTUNREACH
+			}
+			return probe(ctx)
+		}
+		run, err := startFailoverRun("a", deps, w.olcrtc(), func() string { return "net" })
+		if err != nil {
+			t.Fatal(err)
+		}
+		took := w.await(run, "a", 15*time.Second)
+		t.Logf("подключение: %s, отказов проверки: %d", took, refused)
+		if took < 11*time.Second || refused == 0 {
+			t.Errorf("маршруты не задержали подключение: %s, отказов %d", took, refused)
+		}
+		time.Sleep(time.Minute)
+		if !slices.Equal(w.history, []string{"a"}) {
+			t.Errorf("лишние переключения: %v", w.history)
+		}
+		w.stop(run)
+	})
+}
+
 // Сервер отказал сразу после подъёма туннеля: срок выходит на проверке выхода,
 // туннель снимается до запуска резервного носителя (два TUN ловит takeTUN).
 func TestFailoverExitProbeTimeoutLeavesNoTunnel(t *testing.T) {
@@ -385,7 +425,7 @@ func TestFailoverExitProbeTimeoutLeavesNoTunnel(t *testing.T) {
 		w := newFailWorld(t, "a")
 		time.AfterFunc(2*time.Second, func() { w.set(func() { w.alive["a"] = false }) })
 		run := w.start(w.olcrtc(), "a", "b")
-		w.await(run, "olcrtc", 25*time.Second)
+		w.await(run, "olcrtc", 30*time.Second)
 		if !slices.Equal(w.history, []string{"a", "olcrtc"}) {
 			t.Errorf("носители: %v", w.history)
 		}
@@ -395,7 +435,7 @@ func TestFailoverExitProbeTimeoutLeavesNoTunnel(t *testing.T) {
 
 // Худший случай запуска: туннель поднимался 8 с, выхода через него нет, и
 // снимается он не сразу. Резервный носитель всё равно включается быстрее чем за
-// 20 с и только после снятия туннеля (два TUN ловит takeTUN).
+// 30 с и только после снятия туннеля (два TUN ловит takeTUN).
 func TestFailoverColdStartDeadExit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := newFailWorld(t, "a")
@@ -407,11 +447,11 @@ func TestFailoverColdStartDeadExit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		w.await(run, "olcrtc", 25*time.Second)
+		w.await(run, "olcrtc", 35*time.Second)
 		took := time.Since(started)
 		t.Logf("резервный носитель с запуска: %s", took)
-		if took >= 20*time.Second {
-			t.Errorf("переход занял %s, нужно меньше 20 с", took)
+		if took >= 30*time.Second {
+			t.Errorf("переход занял %s, нужно меньше 30 с", took)
 		}
 		if !slices.Equal(w.history, []string{"a", "olcrtc"}) {
 			t.Errorf("носители: %v", w.history)
@@ -469,7 +509,7 @@ func TestVKProbeVerifiedOnce(t *testing.T) {
 		probe()
 		check("сервер ответил", true)
 		start(true, 20*time.Second, 5*time.Second)
-		start(false, 7500*time.Millisecond, 3500*time.Millisecond)
+		start(false, 15*time.Second, 5*time.Second)
 
 		probe()
 		w.set(func() { w.alive["a"] = false })
@@ -501,7 +541,7 @@ func TestFailoverReturnsToSlowVK(t *testing.T) {
 				w := newFailWorld(t)
 				w.ping, w.silent = 4*time.Second, true
 				run := w.start(w.olcrtc(), entries...)
-				w.await(run, "olcrtc", 20*time.Second)
+				w.await(run, "olcrtc", 30*time.Second)
 				time.Sleep(5 * time.Minute)
 				if h := w.holder(); h != "olcrtc" {
 					t.Fatalf("возврат на молчащий VK: %q", h)

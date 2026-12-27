@@ -241,7 +241,8 @@ func (f *failoverController) newRun(p ConnectParams, entries []string, fallback 
 			if err := f.lockDNS(); err != nil {
 				return err
 			}
-			return f.orch.activate(ctx, f.entryParams(p, name))
+			// Без резерва окно стоит подождать: ядро само повторит запрос.
+			return f.orch.activate(ctx, f.entryParams(p, name), fallback && !f.olcrtc.Broken())
 		},
 		Deactivate: f.orch.Stop, AwaitingUser: f.orch.awaitingUser, Received: f.orch.received,
 		ExitProbe: f.newExitProbe(iface),

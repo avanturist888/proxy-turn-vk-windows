@@ -54,7 +54,7 @@ func TestActivateReplacesSessionAndHonoursDeadline(t *testing.T) {
 	launches := stubSessions(o, func(p ConnectParams) bool { return p.Profile != "dead" })
 
 	for _, name := range []string{"a", "b"} {
-		if err := o.activate(context.Background(), ConnectParams{Profile: name, AutoReconnect: true}); err != nil {
+		if err := o.activate(context.Background(), ConnectParams{Profile: name, AutoReconnect: true}, true); err != nil {
 			t.Fatal(err)
 		}
 		if o.sess == nil || o.sess.params.Profile != name || o.sess.params.AutoReconnect {
@@ -66,7 +66,7 @@ func TestActivateReplacesSessionAndHonoursDeadline(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	if err := o.activate(ctx, ConnectParams{Profile: "dead"}); !errors.Is(err, context.DeadlineExceeded) {
+	if err := o.activate(ctx, ConnectParams{Profile: "dead"}, true); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("молчащий сервер: %v", err)
 	}
 	if o.IsRunning() {

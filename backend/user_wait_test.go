@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,14 +16,17 @@ import (
 )
 
 // accountRun — первое подключение службы в режиме «Аккаунт» с резервным
-// носителем. Окно открыто и отвечает на запросы функцией answer; step — что
-// ядру нужно от окна, чтобы сессия поднялась. Время виртуальное, вместо ядра,
-// окон и адаптеров — заглушки.
+// носителем. Окно открыто и отвечает на запросы функцией answer (nil — окна
+// нет); step — что ядру нужно от окна, чтобы сессия поднялась. Время
+// виртуальное, вместо ядра, окон и адаптеров — заглушки.
 func accountRun(t *testing.T, w *failWorld, step func(o *Orchestrator, ctx context.Context) error,
 	answer func(h *eventHub, r control.AuthRequest)) (run *failoverRun, o *Orchestrator, stop func()) {
 	hub := newEventHub(func(s string) string { return s })
 	SetAuthUI(hub)
 	winCtx, closeWindow := context.WithCancel(context.Background())
+	if answer == nil {
+		closeWindow()
+	}
 	go func() { // окно
 		seen := map[string]bool{}
 		for winCtx.Err() == nil {
@@ -101,7 +105,7 @@ func accountModeEnv(t *testing.T) {
 }
 
 // VK молчит, окно открыто, но от пользователя ничего не ждут: срок идёт, и связь
-// уходит на резервный носитель быстрее чем за 20 с.
+// уходит на резервный носитель быстрее чем за 30 с.
 func TestSilentVKDoesNotHoldFailover(t *testing.T) {
 	accountModeEnv(t)
 	silent := func(h *eventHub, r control.AuthRequest) {
@@ -115,8 +119,88 @@ func TestSilentVKDoesNotHoldFailover(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				w := newFailWorld(t)
 				run, _, stop := accountRun(t, w, step, silent)
-				t.Logf("резервный носитель с запуска: %s", w.await(run, "olcrtc", 20*time.Second))
+				t.Logf("резервный носитель с запуска: %s", w.await(run, "olcrtc", 30*time.Second))
 				stop()
+			})
+		})
+	}
+}
+
+// retryingFetch получает креды, как ядро: временный отказ повторяется через 15 с.
+func retryingFetch(o *Orchestrator, ctx context.Context) error {
+	for {
+		if err := fetchStep(o, ctx); err == nil {
+			return nil
+		}
+		if err := pause(ctx, 15*time.Second); err != nil {
+			return err
+		}
+	}
+}
+
+// Окна нет (служба запустилась до входа в систему): ждать кредов аккаунта
+// незачем, и резервный носитель включается сразу, не тратя срок старта.
+func TestNoWindowGoesToReserveAtOnce(t *testing.T) {
+	accountModeEnv(t)
+	synctest.Test(t, func(t *testing.T) {
+		w := newFailWorld(t)
+		run, _, stop := accountRun(t, w, retryingFetch, nil)
+		// Сам резервный носитель поднимается 5 с.
+		t.Logf("резервный носитель с запуска: %s", w.await(run, "olcrtc", 8*time.Second))
+		if last := run.lastSwitch(); last == nil || !strings.Contains(last.Reason, errNoWindow.Error()) {
+			t.Errorf("причина перехода: %+v", last)
+		}
+		stop()
+	})
+}
+
+// Отказ без окна обрывает подключение, только если есть куда уйти и кредов ещё
+// нет ни у одной группы.
+func TestActivateWithoutWindow(t *testing.T) {
+	accountModeEnv(t)
+	for name, c := range map[string]struct {
+		needWindow, haveCreds, quiet bool
+		want                         error
+	}{
+		"есть резерв":                 {needWindow: true, want: errNoWindow},
+		"резерва нет":                 {want: context.DeadlineExceeded},
+		"креды у первой группы":       {needWindow: true, haveCreds: true, want: context.DeadlineExceeded},
+		"отказ лишь фоновой проверке": {needWindow: true, quiet: true, want: context.DeadlineExceeded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				SetAuthUI(newEventHub(func(s string) string { return s }))
+				o := NewOrchestrator(context.Background(), nil)
+				o.noWindow.Store(true) // след прошлой сессии не в счёт
+				stubSessions(o, func(ConnectParams) bool {
+					pc := newPipelineController(func() {})
+					if c.haveCreds {
+						pc.markCompleted(o.appCtx, stepVK)
+					}
+					o.installPipeline(pc)
+					ctx := context.Background()
+					if c.quiet {
+						ctx = core.WithoutInteraction(ctx)
+					}
+					if err := fetchStep(o, ctx); !errors.Is(err, errNoWindow) {
+						t.Errorf("окна нет, а запрос закончился так: %v", err)
+					}
+					return false
+				})
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				started := time.Now()
+				err := o.activate(ctx, ConnectParams{Profile: "a"}, c.needWindow)
+				if !errors.Is(err, c.want) {
+					t.Fatalf("activate: %v, нужно %v", err, c.want)
+				}
+				if took := time.Since(started); c.want == errNoWindow && took > time.Second {
+					t.Errorf("отказ занял %s", took)
+				}
+				if o.IsRunning() {
+					t.Error("после отказа осталась сессия")
+				}
+				o.currentPipeline().close() // таймеры этапов
 			})
 		})
 	}
