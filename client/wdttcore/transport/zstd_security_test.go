@@ -36,8 +36,8 @@ func TestZstdPatchedAgainstGHSAFpmhFrq87rj8(t *testing.T) {
 			t.Fatalf("vulnerable github.com/klauspost/compress %s (need >= v1.20.2)", found)
 		}
 	} else {
-		// Go < 1.27 omits bi.Deps in `go test` binaries; verify declared version in module go.mod.
-		found := readGoModVersion(t, filepath.Join("..", "go.mod"), "github.com/klauspost/compress")
+		// Go < 1.27 omits bi.Deps in `go test` binaries; verify declared version in nearest module go.mod.
+		found := readGoModVersion(t, findGoMod(t), "github.com/klauspost/compress")
 		if found == "" {
 			t.Fatal("github.com/klauspost/compress not found in go.mod")
 		}
@@ -120,6 +120,35 @@ func semverAtLeast(v string, minMaj, minMin, minPat int) bool {
 		return min > minMin
 	}
 	return pat >= minPat
+}
+
+func findGoMod(t *testing.T) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	for {
+		p := filepath.Join(dir, "go.mod")
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatal("go.mod not found in any parent directory")
+		}
+		dir = parent
+	}
+}
+
+func TestReadGoModVersionFindsNearestModule(t *testing.T) {
+	found := readGoModVersion(t, findGoMod(t), "github.com/klauspost/compress")
+	if found == "" {
+		t.Fatal("github.com/klauspost/compress not found in nearest go.mod")
+	}
+	if !semverAtLeast(found, 1, 20, 2) {
+		t.Fatalf("vulnerable github.com/klauspost/compress %s in go.mod (need >= v1.20.2)", found)
+	}
 }
 
 func readGoModVersion(t *testing.T, goModPath, modPath string) string {
