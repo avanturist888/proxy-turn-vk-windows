@@ -234,7 +234,8 @@ jobs:
           Remove-Item -LiteralPath $svcLog -Force -ErrorAction SilentlyContinue
           $p = Start-Process $setup -ArgumentList '/S' -PassThru
           if (-not $p.WaitForExit(300000)) {
-            if (Test-Path $svcLog) { Get-Content $svcLog -Tail 80 }
+            if (Test-Path $svcLog) { Write-Host '== wdtt-install-svc.log =='; Get-Content $svcLog -Tail 80 }
+            if (Test-Path 'C:\ProgramData\WDTT\supervisor.log') { Write-Host '== supervisor.log =='; Get-Content 'C:\ProgramData\WDTT\supervisor.log' -Tail 40 }
             Stop-Process -Id $p.Id -Force; throw 'setup /S поверх службы не завершился за 5 минут'
           }
           if ($p.ExitCode) {

@@ -64,6 +64,27 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+# При запуске Windows PowerShell 5.1 из-под pwsh 7 или 32-битного установщика
+# (через Sysnative) унаследованный PSModulePath с модулями PowerShell 7 может
+# ломать автозагрузку встроенных модулей 5.1. Ставим системные пути 5.1 первыми
+# и возвращаем исходное значение при выходе.
+$origPSModulePath = $env:PSModulePath
+$psModulePathChanged = $false
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    $sysMod = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'
+    $pf64 = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    $pfMod = Join-Path $pf64 'WindowsPowerShell\Modules'
+    $rest = @()
+    if ($env:PSModulePath) {
+        $rest = @($env:PSModulePath -split ';' | Where-Object {
+            $_ -and ($_ -notmatch '(?i)\\PowerShell\\([6-9]|Modules)(\\|$)') -and
+                ($_ -ne $sysMod) -and ($_ -ne $pfMod)
+        })
+    }
+    $env:PSModulePath = (@($sysMod, $pfMod) + $rest) -join ';'
+    $psModulePathChanged = $true
+}
+
 $serviceName = 'WDTTService'
 $taskName = 'WDTT'
 $InstallDir = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
@@ -81,7 +102,10 @@ if ($Source -eq $InstallDir) { $InPlace = $true }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $isAdmin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin -and -not $DryRun) {
-    if ($env:WDTT_NO_ELEVATE -eq '1') { throw 'Нужны права администратора (WDTT_NO_ELEVATE=1 запрещает их запрашивать).' }
+    if ($env:WDTT_NO_ELEVATE -eq '1') {
+        if ($psModulePathChanged) { $env:PSModulePath = $origPSModulePath }
+        throw 'Нужны права администратора (WDTT_NO_ELEVATE=1 запрещает их запрашивать).'
+    }
     $PSBoundParameters['UserAppData'] = $UserAppData
     $PSBoundParameters['Source'] = $Source # полный путь: у процесса с правами другая текущая папка
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
@@ -93,6 +117,7 @@ if (-not $isAdmin -and -not $DryRun) {
         }
     }
     $p = Start-Process powershell.exe -Verb RunAs -ArgumentList $argList -Wait -PassThru
+    if ($psModulePathChanged) { $env:PSModulePath = $origPSModulePath }
     exit $p.ExitCode
 }
 
@@ -141,9 +166,20 @@ function Get-InstallFiles {
     }
 }
 
+function Get-Sha256Hex([string]$path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+    try {
+        return ([System.BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '')
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
 function Test-SameFile([string]$a, [string]$b) {
     (Test-Path -LiteralPath $a) -and (Test-Path -LiteralPath $b) -and
-        ((Get-FileHash -LiteralPath $a -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $b -Algorithm SHA256).Hash)
+        ((Get-Sha256Hex $a) -eq (Get-Sha256Hex $b))
 }
 
 # Старый файл уходит с места, только когда новый уже лежит рядом и проверен.
@@ -433,23 +469,6 @@ function Install-Wdtt {
     }
 }
 
-if ($Uninstall) {
-    if (-not (Get-WdttService) -and -not $DryRun) { Write-Host 'Служба WDTT не установлена.'; exit 0 }
-    Assert-SafeInstallDir
-    Invoke-Step 'Отключаю туннель (wdtt stop)' {
-        # Не ответила — не беда: остановка службы снимает туннель сама.
-        if ((Get-WdttService).Status -eq 'Running' -and (Test-Path -LiteralPath $cliExe)) { & $cliExe stop | Out-Host }
-    }
-    Invoke-Step "Останавливаю службу $serviceName" { Stop-WdttService }
-    Invoke-Step 'Проверяю, что DNS возвращён' { Restore-LeftDns }
-    Invoke-Step "Удаляю службу $serviceName" { Invoke-Native 'sc.exe' @('delete', $serviceName) }
-    Invoke-Step "Удаляю $svcExe" { Remove-Item -LiteralPath $svcExe -Force -ErrorAction SilentlyContinue }
-    if ($DryRun) { Write-Host '[DryRun] Ничего не изменено.'; exit 0 }
-    Write-Host "Готово. Профили службы оставлены в $dataDir."
-    exit 0
-}
-
-Assert-SafeInstallDir
 $svcLogPath = Join-Path $env:TEMP 'wdtt-install-svc.log'
 $transcriptStarted = $false
 if (-not $DryRun) {
@@ -458,17 +477,49 @@ if (-not $DryRun) {
         $transcriptStarted = $true
     } catch { }
 }
+function Restore-SvcEnv {
+    if ($script:transcriptStarted) {
+        try { Stop-Transcript | Out-Null } catch { }
+        $script:transcriptStarted = $false
+    }
+    if ($script:psModulePathChanged) {
+        $env:PSModulePath = $script:origPSModulePath
+        $script:psModulePathChanged = $false
+    }
+}
+
+if ($Uninstall) {
+    try {
+        if (-not (Get-WdttService) -and -not $DryRun) { Write-Host 'Служба WDTT не установлена.'; exit 0 }
+        Assert-SafeInstallDir
+        Invoke-Step 'Отключаю туннель (wdtt stop)' {
+            # Не ответила — не беда: остановка службы снимает туннель сама.
+            if ((Get-WdttService).Status -eq 'Running' -and (Test-Path -LiteralPath $cliExe)) { & $cliExe stop | Out-Host }
+        }
+        Invoke-Step "Останавливаю службу $serviceName" { Stop-WdttService }
+        Invoke-Step 'Проверяю, что DNS возвращён' { Restore-LeftDns }
+        Invoke-Step "Удаляю службу $serviceName" { Invoke-Native 'sc.exe' @('delete', $serviceName) }
+        Invoke-Step "Удаляю $svcExe" { Remove-Item -LiteralPath $svcExe -Force -ErrorAction SilentlyContinue }
+        if ($DryRun) { Write-Host '[DryRun] Ничего не изменено.'; exit 0 }
+        Write-Host "Готово. Профили службы оставлены в $dataDir."
+        exit 0
+    } finally {
+        Restore-SvcEnv
+    }
+}
+
 try {
+    Assert-SafeInstallDir
     Install-Wdtt
 } catch {
     Write-Host "Установка не выполнена: $_"
-    if ($transcriptStarted) { try { Stop-Transcript | Out-Null } catch { } }
+    Restore-SvcEnv
     exit 1
 }
 
-if ($DryRun) { Write-Host '[DryRun] Ничего не изменено.'; exit 0 }
+if ($DryRun) { Write-Host '[DryRun] Ничего не изменено.'; Restore-SvcEnv; exit 0 }
 Write-Host ''
 Write-Host 'Готово. Окно WDTT и команда wdtt работают через службу без прав администратора.'
 Write-Host 'Проверка: wdtt svc status'
-if ($transcriptStarted) { try { Stop-Transcript | Out-Null } catch { } }
+Restore-SvcEnv
 exit 0
